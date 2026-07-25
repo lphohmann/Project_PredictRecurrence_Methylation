@@ -1,0 +1,782 @@
+#!/usr/bin/env Rscript
+################################################################################
+# Fine-Gray Competing Risks
+# Author: Lennart Hohmann
+# rewrite wihtout X and load data types seperatly
+################################################################################
+# LIBRARIES
+################################################################################
+rm(list=ls())
+setwd("~/PhD_Workspace/Project_PredictRecurrence_Methylation/")
+source("./Src/common_utility_functions.R")
+source("./Src/modelling_functions.R")
+
+install_and_load("readr")
+install_and_load("dplyr")
+install_and_load("survival")
+install_and_load("glmnet")
+install_and_load("cmprsk")
+install_and_load("caret")
+install_and_load("data.table")
+install_and_load("riskRegression")
+install_and_load("prodlim")
+install_and_load("devtools")
+install_and_load("fastcmprsk")
+
+################################################################################
+# COMMAND LINE ARGUMENTS
+################################################################################
+args <- commandArgs(trailingOnly = TRUE)
+
+COHORT_NAME <- "TNBC" # 'TNBC', 'ERpHER2n', 'All'
+if (length(args) == 1) COHORT_NAME <- args[1]
+
+################################################################################
+# INPUT / OUTPUT
+################################################################################
+SCRIPT_NAME <- "0_nestedCV"
+
+INFILE_METHYLATION <- "./Data/Molecular/train_methylation.csv"
+INFILE_CLINICAL    <- "./Data/Clinical/train_clinical.csv"
+TRAIN_CPGS         <- "./Data/Set_definitions/Feature_sets/cpg_ids_atac_overlap.txt"
+
+COHORT_TRAIN_IDS <- list(
+  TNBC     = "./Data/Set_definitions/Sample_sets/Train_subcohorts/TNBC_train_ids.csv",
+  ERpHER2n = "./Data/Set_definitions/Sample_sets/Train_subcohorts/ERpHER2n_train_ids.csv",
+  All      = "./Data/Set_definitions/Sample_sets/Train_subcohorts/All_train_ids.csv"
+)
+
+current_output_dir <- file.path("./Output", COHORT_NAME,SCRIPT_NAME)
+dir.create(current_output_dir, recursive = TRUE, showWarnings = FALSE)
+
+################################################################################
+# LOGGING
+################################################################################
+LOGGING <- FALSE
+
+if (LOGGING) {
+  log_path <- file.path(current_output_dir,"run.log")
+  log_con <- file(log_path, open = "wt")
+  sink(log_con, type = "output", split = TRUE)
+  sink(log_con, type = "message")
+}
+
+################################################################################
+# PARAMETERS
+################################################################################
+# Cross-validation
+N_OUTER_FOLDS     <- 5 
+N_INNER_FOLDS     <- 3
+VARIANCE_QUANTILE <- 0.75
+ALPHA_GRID        <- c(0.5)
+
+# Cohort-specific
+ADMIN_CENSORING_CUTOFF <- if (COHORT_NAME == "TNBC") 5.01 else NULL
+ADMIN_CENSORING_CUTOFF <- NULL
+EVAL_TIMES             <- if (COHORT_NAME == "TNBC") 1:5 else 1:8
+
+# Clinical variables (final combined model only)
+CLIN_CONT        <- c("Age", "Size.mm")
+CLIN_CATEGORICAL <- if (COHORT_NAME == "All") c("NHG", "LN", "ER", "PR", "HER2") else c("NHG", "LN")
+CLINVARS_ALL     <- c(CLIN_CONT, CLIN_CATEGORICAL)
+
+################################################################################
+# RUN INFO
+################################################################################
+start_time <- Sys.time()
+cat(paste(rep("=", 80), collapse = ""), "\n")
+cat(sprintf("%s\n", toupper(SCRIPT_NAME)))
+cat(sprintf("Started:             %s\n", start_time))
+cat(sprintf("Cohort:              %s\n", COHORT_NAME))
+cat(sprintf("Clinical variables:  %s\n", paste(CLINVARS_ALL, collapse = ", ")))
+cat(sprintf("Evaluation times:    %s\n", paste(EVAL_TIMES,   collapse = ", ")))
+cat(paste(rep("=", 80), collapse = ""), "\n\n")
+
+################################################################################
+# DATA LOADING AND PREPROCESSING
+################################################################################
+
+cat(sprintf("\n========== LOADING DATA ==========\n"))
+
+# Load sample IDs and data
+train_ids <- read_csv(
+  COHORT_TRAIN_IDS[[COHORT_NAME]], 
+  col_names = FALSE, 
+  show_col_types = FALSE
+)[[1]]
+
+clinical_data <- load_clinical_data(train_ids, INFILE_CLINICAL)
+beta_matrix <- load_methylation_data(train_ids,INFILE_METHYLATION)
+
+################################################################################
+# methylation matrix 
+################################################################################
+
+# Subset beta matrix to predefined CpGs first
+if (!is.null(TRAIN_CPGS)) {
+  beta_matrix <- subset_methylation(beta_matrix, TRAIN_CPGS)
+}
+
+# Convert only the retained CpGs to M-values
+mvals <- beta_to_m(beta_matrix, beta_threshold = 0.001)
+
+X <- mvals #remove
+
+cat(sprintf(
+  "CV feature matrix: %d samples × %d CpGs (methylation-only)\n",
+  nrow(X),
+  ncol(X)
+))
+
+################################################################################
+# clinical matrix 
+################################################################################
+
+# Apply administrative censoring if needed
+if (!is.null(ADMIN_CENSORING_CUTOFF)) {
+  clinical_data <- apply_admin_censoring(
+    clinical_data, "RFi_years", "RFi_event", ADMIN_CENSORING_CUTOFF
+  )
+  clinical_data <- apply_admin_censoring(
+    clinical_data, "OS_years", "OS_event", ADMIN_CENSORING_CUTOFF
+  )
+}
+
+clinical_data$LN <- gsub("N\\+", "Np", clinical_data$LN)
+clin <- clinical_data[c(CLIN_CONT, CLIN_CATEGORICAL)]
+clin <- clin[rownames(X), , drop = FALSE]
+encoded_result <- onehot_encode_clinical(clin, CLIN_CATEGORICAL)
+
+################################################################################
+# COMPETING RISKS OUTCOME DEFINITION
+################################################################################
+
+cat(sprintf("\n========== DEFINING OUTCOMES ==========\n"))
+
+# Create competing risks coding
+# Event = 0: Censored
+# Event = 1: Recurrence (outcome of interest)
+# Event = 2: Death without recurrence (competing risk)
+
+clinical_data$DeathNoR_event <- as.integer(
+  clinical_data$OS_event == 1 & clinical_data$RFi_event == 0
+)
+clinical_data$DeathNoR_years <- clinical_data$OS_years
+
+clinical_data$CompRisk_event_coded <- 0
+clinical_data$CompRisk_event_coded[clinical_data$RFi_event == 1] <- 1
+clinical_data$CompRisk_event_coded[clinical_data$DeathNoR_event == 1] <- 2
+
+clinical_data$time_to_CompRisk_event <- pmin(
+  clinical_data$RFi_years, 
+  clinical_data$DeathNoR_years
+)
+
+# Print outcome summary
+cat(sprintf("Competing risks summary:\n"))
+cat(sprintf("  Censored: %d (%.1f%%)\n", 
+            sum(clinical_data$CompRisk_event_coded == 0),
+            100 * mean(clinical_data$CompRisk_event_coded == 0)))
+cat(sprintf("  RFI events: %d (%.1f%%)\n", 
+            sum(clinical_data$CompRisk_event_coded == 1),
+            100 * mean(clinical_data$CompRisk_event_coded == 1)))
+cat(sprintf("  Death without Recurrence: %d (%.1f%%)\n", 
+            sum(clinical_data$CompRisk_event_coded == 2),
+            100 * mean(clinical_data$CompRisk_event_coded == 2)))
+
+# Create survival objects for CoxNet
+y_rfi <- Surv(clinical_data$RFi_years, clinical_data$RFi_event)
+y_death_no_r <- Surv(clinical_data$DeathNoR_years, clinical_data$DeathNoR_event)
+
+################################################################################
+# NESTED CROSS-VALIDATION SETUP
+################################################################################
+
+cat(sprintf("\n========== NESTED CROSS-VALIDATION ==========\n"))
+cat(sprintf("Outer folds: %d\n", N_OUTER_FOLDS))
+cat(sprintf("Inner folds: %d\n", N_INNER_FOLDS))
+cat(sprintf("Alpha grid: %s\n", paste(ALPHA_GRID, collapse = ", ")))
+
+# Create stratified outer folds based on RFI events
+# Stratification ensures similar event rates across folds
+
+set.seed(142) #123
+outer_folds <- createFolds(
+  y = clinical_data$RFi_event,
+  k = N_OUTER_FOLDS,
+  list = TRUE,
+  returnTrain = FALSE  # Returns test indices
+)
+
+# Storage for results
+outer_fold_results <- list()
+
+################################################################################
+# OUTER CV LOOP - Performance Estimation
+################################################################################
+
+for (fold_idx in 1:N_OUTER_FOLDS) {
+  cat(sprintf("\n========== OUTER FOLD %d/%d ==========\n", 
+              fold_idx, N_OUTER_FOLDS))
+  
+  fold_start_time <- Sys.time()
+  
+  # --------------------------------------------------------------------------
+  # Split Data into Outer Train and Test
+  # --------------------------------------------------------------------------
+  
+  test_idx <- outer_folds[[fold_idx]]
+  train_idx <- setdiff(1:nrow(X), test_idx)
+  
+  outer_data <- cv_data_prep(X,clinical_data,train_idx,test_idx)
+  
+  X_train <- outer_data$X_train
+  X_test <- outer_data$X_test
+  clinical_train <- outer_data$clinical_train
+  clinical_test <- outer_data$clinical_test
+  
+  y_rfi_train <- y_rfi[train_idx]
+  y_rfi_test <- y_rfi[test_idx]
+  
+  y_death_train <- y_death_no_r[train_idx]
+  y_death_test <- y_death_no_r[test_idx]
+  
+  cat(sprintf("Train: n=%d (RFi=%d, Death=%d)\n",
+              nrow(X_train), 
+              sum(clinical_train$RFi_event), 
+              sum(clinical_train$DeathNoR_event)))
+  cat(sprintf("Test: n=%d (RFi=%d, Death=%d)\n",
+              nrow(X_test), 
+              sum(clinical_test$RFi_event), 
+              sum(clinical_test$DeathNoR_event)))
+  
+  # --------------------------------------------------------------------------
+  # INNER CV LOOP #1: CoxNet for RFI
+  # --------------------------------------------------------------------------
+  
+  # Reduce dimensionality before elastic net
+  # Feature Filtering on Outer Training Data
+  cat(sprintf("\n========== COXNET FOR RFI ==========\n"))
+  
+  X_train_filtered <- prepare_filtered_features(
+    X = X_train,
+    vars_preserve = NULL,
+    variance_quantile = VARIANCE_QUANTILE,
+    apply_cox_filter = FALSE)
+  
+  # PURPOSE: Select features predictive of recurrence
+  # Cox proportional hazards with elastic net regularization
+  rfi_model <- tune_and_fit_coxnet(
+    X_train = X_train_filtered,
+    y_train = y_rfi_train,
+    clinical_train = clinical_train,
+    event_col = "RFi_event",
+    alpha_grid = ALPHA_GRID,
+    penalty_factor = rep(1, ncol(X_train_filtered)),
+    n_inner_folds = N_INNER_FOLDS,
+    outcome_name = "RFI"
+  )
+  
+  # Extract coefficients and features
+  rfi_coef_res <- extract_nonzero_coefs(rfi_model$final_fit)
+  coef_rfi_df <- rfi_coef_res$coef_df
+  features_rfi <- rfi_coef_res$features
+  
+  cat(sprintf(
+    "BEST RFI MODEL: Alpha=%.2f, Lambda=%.6f, Features=%d\n",
+    rfi_model$best_alpha, 
+    rfi_model$best_lambda, 
+    length(features_rfi)
+  ))
+  
+  cat("Selected:", paste(features_rfi, collapse=", "), "\n")
+  
+  # --------------------------------------------------------------------------
+  # INNER CV LOOP #2: CoxNet for Death without Recurrence
+  # --------------------------------------------------------------------------
+  
+  # Feature Filtering on Outer Training Data
+  cat(sprintf("\n========== COXNET FOR DEATH w/o RECURRENCE ==========\n"))
+  
+  # PURPOSE: Select features predictive of death (competing risk)
+  # This ensures we account for features that predict competing events
+  
+  death_model <- tune_and_fit_coxnet(
+    X_train = X_train_filtered,
+    y_train = y_death_train,
+    clinical_train = clinical_train,
+    event_col = "DeathNoR_event",
+    alpha_grid = ALPHA_GRID,
+    penalty_factor = rep(1, ncol(X_train_filtered)),
+    n_inner_folds = N_INNER_FOLDS,
+    outcome_name = "DeathNoR"
+  )
+  
+  # Extract coefficients and features
+  death_coef_res <- extract_nonzero_coefs(death_model$final_fit)
+  coef_death_df <- death_coef_res$coef_df
+  features_death <- death_coef_res$features
+  
+  cat(sprintf(
+    "BEST DeathNoR MODEL: Alpha=%.2f, Lambda=%.6f, Features=%d\n",
+    death_model$best_alpha, 
+    death_model$best_lambda, 
+    length(features_death)
+  ))
+  
+  cat("Selected:", paste(features_death, collapse=", "), "\n")
+  
+  # --------------------------------------------------------------------------
+  # Pool Features from Both Models
+  # --------------------------------------------------------------------------
+  
+  features_pooled <- union(features_rfi, features_death)
+  
+  cat(sprintf("\n--- Feature Pooling ---\n"))
+  cat(sprintf("RFI features: %d\n", length(features_rfi)))
+  cat(sprintf("Death features: %d\n", length(features_death)))
+  cat(sprintf("Overlap: %d\n", length(intersect(features_rfi, features_death))))
+  cat(sprintf("Pooled total: %d\n", length(features_pooled)))
+  
+  # Check if any features were selected
+  if (length(features_pooled) == 0) {
+    cat(sprintf("Fold %d: No features selected by either model. Skipping fold.", fold_idx))
+    warning(sprintf("Fold %d: No features selected by either model. Skipping fold.", fold_idx))
+    
+    outer_fold_results[[fold_idx]] <- list(
+      metadata = list(
+        fold_idx = fold_idx,
+        skipped = TRUE,
+        reason = "No features selected by either CoxNet model"
+      )
+    )
+    next
+    
+  }
+  
+  # Prepare Fine-Gray input
+  X_pooled_train <- X_train[, features_pooled, drop = FALSE]
+  X_pooled_test <- X_test[, features_pooled, drop = FALSE]
+  
+  # --------------------------------------------------------------------------
+  # Fit Penalized Fine-Gray Model (MRS Construction)
+  # --------------------------------------------------------------------------
+  # dont do feature selection only do RS calcualtion
+  
+  cat(sprintf("\n========== PENALIZED FINE-GRAY (MRS CONSTRUCTION) ==========\n"))
+  
+  pFG_res <- fit_penalized_finegray_cv(
+    X_input = X_pooled_train[, features_pooled, drop = FALSE],
+    clinical_input = clinical_train,
+    eval_times = EVAL_TIMES,
+    alpha_seq = 0,
+    lambda_seq = NULL,
+    cr_time = "time_to_CompRisk_event",
+    cr_event = "CompRisk_event_coded",
+    penalty = "RIDGE",
+    n_inner_folds = N_INNER_FOLDS
+  )
+  
+  # Extract CpGs and their coefficients
+  pFG_selected_cpgs <- pFG_res$results_table$feature[pFG_res$results_table$selected]
+  pFG_cpg_coefs <- setNames(
+    pFG_res$results_table$pFG_coefficient[pFG_res$results_table$selected],
+    pFG_selected_cpgs
+  )
+  
+  # Extract scaling parameters (CpGs were scaled inside pFG model)
+  pFG_cpg_scaling <- list(
+    center = setNames(
+      pFG_res$results_table$scale_center[pFG_res$results_table$selected],
+      pFG_selected_cpgs
+    ),
+    scale = setNames(
+      pFG_res$results_table$scale_scale[pFG_res$results_table$selected],
+      pFG_selected_cpgs
+    )
+  )
+  
+  cat(sprintf("BEST PENALIZED FG: Alpha=%.2f, Lambda=%.6f, CpGs=%d\n",
+              pFG_res$best_alpha,
+              pFG_res$best_lambda,
+              length(pFG_selected_cpgs)))
+  cat("Selected CpGs:", paste(pFG_selected_cpgs, collapse=", "), "\n")
+  
+  # --------------------------------------------------------------------------
+  # Calculate Methylation Risk Score (MRS)
+  # --------------------------------------------------------------------------
+  
+  # Training MRS
+  mrs_train <- calculate_methylation_risk_score(
+    X_data = X_pooled_train,
+    cpg_coefficients = pFG_cpg_coefs,
+    scaling_params = pFG_cpg_scaling,
+    verbose = TRUE
+  )
+  
+  # Test MRS (using same scaling)
+  mrs_test <- calculate_methylation_risk_score(
+    X_data = X_pooled_test,
+    cpg_coefficients = pFG_cpg_coefs,
+    scaling_params = pFG_cpg_scaling,
+    verbose = TRUE
+  )
+  
+  MRS_train <- mrs_train$mrs
+  MRS_test <- mrs_test$mrs
+  
+  # Scale the MRS itself (optional)
+  mrs_train_scaled <- scale(MRS_train)
+  mrs_scaling <- list(
+    center = attr(mrs_train_scaled, "scaled:center"),
+    scale = attr(mrs_train_scaled, "scaled:scale")
+  )
+  
+  MRS_train <- as.numeric(mrs_train_scaled)
+  MRS_test <- as.numeric(scale(MRS_test, 
+                               center = mrs_scaling$center, 
+                               scale = mrs_scaling$scale))
+  
+  cat("  MRS scaled to mean=0, sd=1\n")
+  
+  # --------------------------------------------------------------------------
+  # Prepare Data for Final Unpenalized Fine-Gray Model
+  # --------------------------------------------------------------------------
+  
+  cat(sprintf("\n--- Preparing Final Model Data ---\n"))
+  
+  # Verify row alignment
+  if (!identical(rownames(clinical_train), rownames(X_pooled_train))) {
+    stop("Row names don't match between clinical_train and X_pooled_train")
+  }
+  
+  # Build training data
+  fgr_train_data <- data.frame(
+    time_to_CompRisk_event = clinical_train$time_to_CompRisk_event,
+    CompRisk_event_coded = clinical_train$CompRisk_event_coded,
+    encoded_result$encoded_df[rownames(X_pooled_train), , drop = FALSE],
+    MeRS = MRS_train,
+    row.names = rownames(clinical_train)
+  )
+  
+  # Build test data
+  fgr_test_data <- data.frame(
+    time_to_CompRisk_event = clinical_test$time_to_CompRisk_event,
+    CompRisk_event_coded = clinical_test$CompRisk_event_coded,
+    encoded_result$encoded_df[rownames(X_pooled_test), , drop = FALSE],
+    MeRS = MRS_test,
+    row.names = rownames(clinical_test)
+  )
+  
+  # Scale clinical continuous variables
+  clin_train_scaled <- scale(fgr_train_data[, CLIN_CONT, drop = FALSE])
+  clin_scaling <- list(
+    variables = CLIN_CONT,
+    center = attr(clin_train_scaled, "scaled:center"),
+    scale = attr(clin_train_scaled, "scaled:scale")
+  )
+  
+  clin_test_scaled <- scale(
+    fgr_test_data[, CLIN_CONT, drop = FALSE],
+    center = clin_scaling$center,
+    scale = clin_scaling$scale
+  )
+  
+  fgr_train_data[, CLIN_CONT] <- clin_train_scaled
+  fgr_test_data[, CLIN_CONT] <- clin_test_scaled
+  
+  cat(sprintf("  Final model predictors: %s\n", 
+              paste(setdiff(colnames(fgr_train_data), 
+                            c("time_to_CompRisk_event", "CompRisk_event_coded")), 
+                    collapse=", ")))
+  
+  # --------------------------------------------------------------------------
+  # Fit Unpenalized Fine-Gray Model 1: only MRS
+  
+  cat(sprintf("\n========== UNPENALIZED FINE-GRAY MODELS ==========\n"))
+  
+  fgr_MRS <- fit_fine_gray_model(
+    fgr_data = fgr_train_data[,!colnames(fgr_train_data) %in% names(encoded_result$encoded_df)],
+    cr_time = "time_to_CompRisk_event",
+    cr_event = "CompRisk_event_coded",
+    cause = 1
+  )
+  
+  fgr_MRS <- fgr_MRS$model
+  
+  # Fit Unpenalized Fine-Gray Model 2: only clin
+  
+  fgr_CLIN <- fit_fine_gray_model(
+    fgr_data = fgr_train_data[,colnames(fgr_train_data) != "MeRS"],
+    cr_time = "time_to_CompRisk_event",
+    cr_event = "CompRisk_event_coded",
+    cause = 1
+  )
+  
+  fgr_CLIN <- fgr_CLIN$model
+  
+  # Fit Unpenalized Fine-Gray Model 3: both
+  
+  fgr_COMBINED <- fit_fine_gray_model(
+    fgr_data = fgr_train_data,
+    cr_time = "time_to_CompRisk_event",
+    cr_event = "CompRisk_event_coded",
+    cause = 1
+  )
+  
+  fgr_COMBINED <- fgr_COMBINED$model
+  
+  # --------------------------------------------------------------------------
+  # Evaluate Final Model Performance on Test Set
+  # --------------------------------------------------------------------------
+  
+  cat(sprintf("\n--- Test Set Performance ---\n"))
+  
+  score_fg <- Score(
+    list("FGR_MRS" = fgr_MRS,
+         "FGR_CLIN" = fgr_CLIN,
+         "FGR_COMBINED" = fgr_COMBINED),
+    formula = Hist(time_to_CompRisk_event, CompRisk_event_coded) ~ 1,
+    data = fgr_test_data,
+    cause = 1,
+    times = EVAL_TIMES,
+    metrics = c("auc", "brier"),
+    summary = c("ibs"),
+    se.fit = TRUE,
+    conf.int = 0.95,
+    null.model = TRUE,
+    cens.model = "cox"
+  )
+  
+  # ---- C-index (Wolbers, competing risks) at a single overall horizon ----
+  # tau = max(EVAL_TIMES) mirrors your IBS horizon; swap to a fixed value (e.g. 7)
+  # if you're restricting evaluation per the follow-up analysis you did earlier
+  tau <- max(EVAL_TIMES)
+  
+  cindex_fold <- pec::cindex(
+    object     = list("FGR_MRS"      = fgr_MRS,
+                      "FGR_CLIN"     = fgr_CLIN,
+                      "FGR_COMBINED" = fgr_COMBINED),
+    formula    = Hist(time_to_CompRisk_event, CompRisk_event_coded) ~ 1,
+    data       = fgr_test_data,
+    cause      = 1,
+    cens.model = "cox",
+    eval.times = tau,
+    pred.times = tau
+  )
+  
+  # ---- Null model Brier scores (for scaled Brier / IPA) -- already computed  ----
+  # since null.model = TRUE, "Null model" rows already exist in score_fg$Brier$score
+  brier_null <- score_fg$Brier$score[model == "Null model"]
+  
+  fgr_performances <- list()
+  for(fgmodel in c("FGR_CLIN","FGR_MRS","FGR_COMBINED")) {
+    
+    # Extract performance metrics
+    auc_model <- score_fg$AUC$score[model == fgmodel]
+    brier_model <- score_fg$Brier$score[model == fgmodel]
+    eval_times <- auc_model$times
+    
+    auc_cols <- setNames(auc_model$AUC, paste0("auc_", eval_times, "yr"))
+    brier_cols <- setNames(brier_model$Brier, paste0("brier_", eval_times, "yr"))
+    
+    # ---- Scaled Brier / IPA at each timepoint: 1 - (model Brier / null Brier) ----
+    scaled_brier_vals <- 1 - (brier_model$Brier / brier_null$Brier)
+    scaled_brier_cols <- setNames(scaled_brier_vals, paste0("scaled_brier_", eval_times, "yr"))
+    
+    # ---- Overall scaled IBS (same logic, applied to the integrated Brier score) ----
+    ibs_model <- brier_model[times == max(times), IBS]
+    ibs_null  <- brier_null[times == max(times), IBS]
+    scaled_ibs <- 1 - (ibs_model / ibs_null)
+    
+    # ---- C-index for this model at tau ----
+    cindex_val <- cindex_fold$AppCindex[[fgmodel]]
+    
+    fgr_perf <- data.frame(
+      model      = fgmodel,
+      cindex     = cindex_val,
+      mean_auc   = mean(auc_model$AUC, na.rm = TRUE),
+      final_ibs  = ibs_model,
+      scaled_ibs = scaled_ibs,
+      as.list(auc_cols),
+      as.list(brier_cols),
+      as.list(scaled_brier_cols)
+    )
+    
+    fgr_perf[, -1] <- round(fgr_perf[, -1], 2)
+    fgr_performances <- append(fgr_performances, list(fgr_perf))
+  }
+  fgr_performances <- do.call(rbind, fgr_performances)
+  print(fgr_performances)
+  
+  # --------------------------------------------------------------------------
+  # Extract and Store Coefficients
+  # --------------------------------------------------------------------------
+  
+  cat(sprintf("\n--- Extracting Model Coefficients ---\n"))
+  
+  # 1. CoxNet: Comparison table
+  names(coef_rfi_df) <- c("feature", "cox_rfi_coef")
+  names(coef_death_df) <- c("feature", "cox_death_coef")
+  coef_coxnet <- merge(coef_rfi_df, coef_death_df, by = "feature", all = TRUE)
+  coef_coxnet$cox_rfi_HR <- ifelse(is.na(coef_coxnet$cox_rfi_coef), 
+                                   NA, 
+                                   exp(coef_coxnet$cox_rfi_coef))
+  coef_coxnet$cox_death_HR <- ifelse(is.na(coef_coxnet$cox_death_coef), 
+                                     NA, 
+                                     exp(coef_coxnet$cox_death_coef))
+  coef_coxnet <- coef_coxnet[c("feature", "cox_rfi_coef", "cox_rfi_HR", 
+                               "cox_death_coef", "cox_death_HR")]
+  rownames(coef_coxnet) <- NULL
+  
+  # 2. Penalized FG: CpG coefficients for MRS
+  coef_penalized_fg <- data.frame(
+    feature = pFG_selected_cpgs,
+    pen_fg_coef = pFG_cpg_coefs,
+    pen_fg_HR = exp(pFG_cpg_coefs),
+    stringsAsFactors = FALSE,
+    row.names = NULL
+  )
+  
+  # 3. FG coefficients
+  fg_models <- list(CLIN = fgr_CLIN,MRS = fgr_MRS,COMBINED = fgr_COMBINED)
+  fg_coefs <- list()
+  
+  for (nm in names(fg_models)) {
+    fgm <- fg_models[[nm]]
+    
+    fg_coef <- fgm$crrFit$coef
+    
+    fg_coefs[[nm]] <- data.frame(
+      feature = names(fg_coef),
+      fg_coef = as.vector(fg_coef),
+      fg_HR = exp(as.vector(fg_coef)),
+      stringsAsFactors = FALSE
+    )
+  }
+  #fg_coefs$MRS
+  #fg_coefs$COMBINED
+  
+  # --------------------------------------------------------------------------
+  # Store Fold Results
+  # --------------------------------------------------------------------------
+  
+  outer_fold_results[[fold_idx]] <- list(
+    
+    # ========== FOLD METADATA ==========
+    metadata = list(
+      fold_idx = fold_idx,
+      included_clinical_features = c(encoded_result$encoded_cols,CLIN_CONT),
+      train_samples = rownames(X_train),
+      test_samples = rownames(X_test)
+    ),
+    
+    # ========== COXNET FEATURE SELECTION ==========
+    coxnet = list(
+      features_rfi = features_rfi,
+      features_death = features_death,
+      coefficients = coef_coxnet
+    ),
+    
+    # ========== PENALIZED FINE-GRAY (MRS) ==========
+    penalized_fg = list(
+      input_cpgs = pFG_selected_cpgs,
+      coefficients = coef_penalized_fg
+    ),
+    
+    # ========== FINAL FINE-GRAY MODEL ==========
+    unpenalized_fgs = list(
+      train_data = fgr_train_data,
+      test_data = fgr_test_data,
+      models = fg_models,
+      coefficients = fg_coefs,
+      performances = fgr_performances)
+  )
+  
+  fold_runtime <- as.numeric(difftime(Sys.time(), fold_start_time, units = "mins"))
+  cat(sprintf("\n✓ Fold %d completed in %.1f minutes\n", fold_idx, fold_runtime))
+}
+
+################################################################################
+# SAVE RAW CV RESULTS (SAFETY BACKUP)
+################################################################################
+#load("./output/FineGray/ERpHER2n/Combined/Unadjusted/outer_fold_results.RData")
+
+nCV_results <- list(
+  outer_fold_results = outer_fold_results,
+  aggregated_perf_results = NULL,
+  stability_results = NULL
+)
+
+save(nCV_results, file = file.path(current_output_dir, 
+                                   "outer_fold_results.RData"))
+cat("Outer fold results saved (backup)\n")
+
+################################################################################
+# load RAW CV RESULTS (SAFETY BACKUP)
+################################################################################
+#load(file.path(current_output_dir, 
+#               "outer_fold_results.RData"))
+
+# only include valid folds (where not skipped)
+outer_fold_results <- Filter(function(f) {
+  !is.null(f) && !isTRUE(f$metadata$skipped)
+}, outer_fold_results)
+
+# print number of valid folds
+cat("Number of valid outer folds:", length(outer_fold_results), "\n")
+
+################################################################################
+# AGGREGATE CV RESULTS
+################################################################################
+
+perf_results_mrs <- aggregate_cv_performance_threefg(
+  outer_fold_results,
+  model_name = "FGR_MRS")
+
+perf_results_clin <- aggregate_cv_performance_threefg(
+  outer_fold_results,
+  model_name = "FGR_CLIN")
+
+perf_results_combined <- aggregate_cv_performance_threefg(
+  outer_fold_results,
+  model_name = "FGR_COMBINED")
+
+aggregated_perf <- list(FGR_MRS = perf_results_mrs,
+                        FGR_CLIN= perf_results_clin,
+                        FGR_COMBINED= perf_results_combined)
+
+stability_results <- assess_finegray_stability_threefg(
+  outer_fold_results
+)
+
+################################################################################
+# SAVE COMPLETE CV RESULTS (OVERWRITES BACKUP)
+################################################################################
+
+nCV_results <- list(
+  outer_fold_results = outer_fold_results,
+  aggregated_perf_results = aggregated_perf,
+  stability_results = stability_results
+)
+
+save(nCV_results, file = file.path(current_output_dir,
+                                   "outer_fold_results.RData"))
+
+cat("Outer fold results saved (complete with aggregations)\n")
+
+################################################################################
+# CLEANUP AND FINISH
+################################################################################
+total_runtime <- as.numeric(difftime(Sys.time(), start_time, units = "mins"))
+cat(paste(rep("=", 80), collapse = ""), "\n")
+cat(sprintf("PIPELINE COMPLETED\n"))
+cat(sprintf("Finished:      %s\n", Sys.time()))
+cat(sprintf("Total runtime: %.1f minutes\n", total_runtime))
+cat(paste(rep("=", 80), collapse = ""), "\n")
+
+if (LOGGING) {
+  sink(type = "message")
+  sink(type = "output")
+  close(log_con)
+}
