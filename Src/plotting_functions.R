@@ -210,62 +210,62 @@ plot_coxnet_stability_heatmap <- function(
 }
 
 
-
-plot_time_dependent_auc <- function(perf_results, models = NULL, cohort = NULL,
-                                    legend = NULL, x_max = 10, plot_dir = NULL) {
-  if (is.null(models)) models <- names(perf_results)
-  
-  auc_list <- lapply(models, function(m) {
-    df     <- perf_results[[m]]$summary
-    auc_df <- df[grep("^auc_", df$metric), ]
-    auc_df$time  <- as.numeric(gsub("auc_(\\d+)yr", "\\1", auc_df$metric))
-    auc_df$model <- m
-    auc_df
-  })
-  auc_metrics <- do.call(rbind, auc_list)
-  
-  if (nrow(auc_metrics) == 0) {
-    warning("No AUC metrics found.")
-    return(invisible(NULL))
-  }
-  
-  model_colors <- c(
-    "FGR_MRS"      = "#2166AC",
-    "FGR_CLIN"     = "#B2182B",
-    "FGR_COMBINED" = "#1B9E77"
-  )
-  
-  p <- ggplot(auc_metrics, aes(x = time, y = mean, color = model, fill = model)) +
-    geom_ribbon(aes(ymin = ci_lower, ymax = ci_upper), alpha = 0.15, color = NA) +
-    geom_line(linewidth = 1.2) +
-    geom_point(size = 2.5) +
-    geom_hline(yintercept = 0.5, linetype = "dashed", color = "gray40", alpha = 0.7) +
-    scale_x_continuous(breaks = 1:x_max, limits = c(1, x_max)) +
-    scale_y_continuous(limits = c(0, 1.1), breaks = seq(0, 1, 0.1)) +
-    scale_color_manual(values = model_colors) +
-    scale_fill_manual(values = model_colors) +
-    labs(
-      title    = paste0(cohort, ": Time-Dependent Discrimination"),
-      subtitle = sprintf("Discrimination across %d-year follow-up (mean ± 95%% CI)", max(auc_metrics$time)),
-      x        = "Time Since Diagnosis (years)",
-      y        = "Time-dependent AUC",
-      color    = "Model",
-      fill     = "Model"
-    ) +
-    get_publication_theme() +
-    theme(
-      plot.caption    = element_text(hjust = 0, size = 9, color = "gray40"),
-      legend.position = if (is.null(legend)) "none" else "top"
-    )
-  
-  if (!is.null(plot_dir)) {
-    if (!dir.exists(plot_dir)) dir.create(plot_dir, recursive = TRUE)
-    ggsave(file.path(plot_dir, "time_dependent_auc.pdf"), p, width = 8, height = 5)
-    cat(sprintf("  Saved: time_dependent_auc.pdf \n"))
-  }
-  
-  invisible(p)
-}
+# 
+# plot_time_dependent_auc <- function(perf_results, models = NULL, cohort = NULL,
+#                                     legend = NULL, x_max = 10, plot_dir = NULL) {
+#   if (is.null(models)) models <- names(perf_results)
+#   
+#   auc_list <- lapply(models, function(m) {
+#     df     <- perf_results[[m]]$summary
+#     auc_df <- df[grep("^auc_", df$metric), ]
+#     auc_df$time  <- as.numeric(gsub("auc_(\\d+)yr", "\\1", auc_df$metric))
+#     auc_df$model <- m
+#     auc_df
+#   })
+#   auc_metrics <- do.call(rbind, auc_list)
+#   
+#   if (nrow(auc_metrics) == 0) {
+#     warning("No AUC metrics found.")
+#     return(invisible(NULL))
+#   }
+#   
+#   model_colors <- c(
+#     "FGR_MRS"      = "#2166AC",
+#     "FGR_CLIN"     = "#B2182B",
+#     "FGR_COMBINED" = "#1B9E77"
+#   )
+#   
+#   p <- ggplot(auc_metrics, aes(x = time, y = mean, color = model, fill = model)) +
+#     geom_ribbon(aes(ymin = ci_lower, ymax = ci_upper), alpha = 0.15, color = NA) +
+#     geom_line(linewidth = 1.2) +
+#     geom_point(size = 2.5) +
+#     geom_hline(yintercept = 0.5, linetype = "dashed", color = "gray40", alpha = 0.7) +
+#     scale_x_continuous(breaks = 1:x_max, limits = c(1, x_max)) +
+#     scale_y_continuous(limits = c(0, 1.1), breaks = seq(0, 1, 0.1)) +
+#     scale_color_manual(values = model_colors) +
+#     scale_fill_manual(values = model_colors) +
+#     labs(
+#       title    = paste0(cohort, ": Time-Dependent Discrimination"),
+#       subtitle = sprintf("Discrimination across %d-year follow-up (mean ± 95%% CI)", max(auc_metrics$time)),
+#       x        = "Time Since Diagnosis (years)",
+#       y        = "Time-dependent AUC",
+#       color    = "Model",
+#       fill     = "Model"
+#     ) +
+#     get_publication_theme() +
+#     theme(
+#       plot.caption    = element_text(hjust = 0, size = 9, color = "gray40"),
+#       legend.position = if (is.null(legend)) "none" else "top"
+#     )
+#   
+#   if (!is.null(plot_dir)) {
+#     if (!dir.exists(plot_dir)) dir.create(plot_dir, recursive = TRUE)
+#     ggsave(file.path(plot_dir, "time_dependent_auc.pdf"), p, width = 8, height = 5)
+#     cat(sprintf("  Saved: time_dependent_auc.pdf \n"))
+#   }
+#   
+#   invisible(p)
+# }
 
 
 
@@ -348,7 +348,135 @@ make_performance_table <- function(
 
 
 
+plot_time_dependent_auc <- function(perf_results, models = NULL, cohort = NULL,
+                                    legend = NULL, x_max = 10, y_limits = NULL,
+                                    plot_dir = NULL) {
+  if (is.null(models)) models <- names(perf_results)
+  
+  auc_list <- lapply(models, function(m) {
+    df     <- perf_results[[m]]$summary
+    auc_df <- df[grep("^auc_", df$metric), ]
+    auc_df$time  <- as.numeric(gsub("auc_(\\d+)yr", "\\1", auc_df$metric))
+    auc_df$model <- m
+    auc_df
+  })
+  auc_metrics <- do.call(rbind, auc_list)
+  
+  if (nrow(auc_metrics) == 0) {
+    warning("No AUC metrics found.")
+    return(invisible(NULL))
+  }
+  
+  model_colors <- c(
+    "FGR_MRS"      = "#2166AC",
+    "FGR_CLIN"     = "#B2182B",
+    "FGR_COMBINED" = "#1B9E77"
+  )
+  
+  # Auto-range if not explicitly supplied, so single-cohort use still works
+  if (is.null(y_limits)) {
+    y_limits <- c(0, 1.1)
+  }
+  
+  p <- ggplot(auc_metrics, aes(x = time, y = mean, color = model, fill = model)) +
+    geom_ribbon(aes(ymin = ci_lower, ymax = ci_upper), alpha = 0.15, color = NA) +
+    geom_line(linewidth = 1.2) +
+    geom_point(size = 2.5) +
+    geom_hline(yintercept = 0.5, linetype = "dashed", color = "gray40", alpha = 0.7) +
+    scale_x_continuous(breaks = 1:x_max, limits = c(1, x_max)) +
+    scale_y_continuous(limits = y_limits, breaks = scales::pretty_breaks(n = 6)) +
+    scale_color_manual(values = model_colors) +
+    scale_fill_manual(values = model_colors) +
+    labs(
+      title    = paste0(cohort, ": Time-Dependent Discrimination"),
+      subtitle = sprintf("Discrimination across %d-year follow-up (mean ± 95%% CI)", max(auc_metrics$time)),
+      x        = "Time Since Diagnosis (years)",
+      y        = "Time-dependent AUC",
+      color    = "Model",
+      fill     = "Model"
+    ) +
+    get_publication_theme() +
+    theme(
+      plot.caption    = element_text(hjust = 0, size = 9, color = "gray40"),
+      legend.position = if (is.null(legend)) "none" else "top"
+    )
+  
+  if (!is.null(plot_dir)) {
+    if (!dir.exists(plot_dir)) dir.create(plot_dir, recursive = TRUE)
+    ggsave(file.path(plot_dir, "time_dependent_auc.pdf"), p, width = 8, height = 5)
+    cat(sprintf("  Saved: time_dependent_auc.pdf \n"))
+  }
+  
+  invisible(p)
+}
 
+
+plot_time_dependent_brier <- function(perf_results, models = NULL, cohort = NULL,
+                                      legend = NULL, x_max = 10, y_limits = NULL,
+                                      plot_dir = NULL) {
+  if (is.null(models)) models <- names(perf_results)
+  
+  brier_list <- lapply(models, function(m) {
+    df        <- perf_results[[m]]$summary
+    brier_df  <- df[grep("^scaled_brier_", df$metric), ]
+    brier_df$time  <- as.numeric(gsub("scaled_brier_(\\d+)yr", "\\1", brier_df$metric))
+    brier_df$model <- m
+    brier_df
+  })
+  brier_metrics <- do.call(rbind, brier_list)
+  
+  if (nrow(brier_metrics) == 0) {
+    warning("No scaled Brier metrics found.")
+    return(invisible(NULL))
+  }
+  
+  model_colors <- c(
+    "FGR_MRS"      = "#2166AC",
+    "FGR_CLIN"     = "#B2182B",
+    "FGR_COMBINED" = "#1B9E77"
+  )
+  
+  # Auto-range (data-driven, includes 0) only if caller didn't fix one
+  if (is.null(y_limits)) {
+    auto_range <- range(c(brier_metrics$ci_lower, brier_metrics$ci_upper, 0), na.rm = TRUE)
+    pad        <- diff(auto_range) * 0.08
+    y_limits   <- c(auto_range[1] - pad, auto_range[2] + pad)
+  }
+  
+  p <- ggplot(brier_metrics, aes(x = time, y = mean, color = model, fill = model)) +
+    geom_ribbon(aes(ymin = ci_lower, ymax = ci_upper), alpha = 0.15, color = NA) +
+    geom_line(linewidth = 1.2) +
+    geom_point(size = 2.5) +
+    geom_hline(yintercept = 0, linetype = "dashed", color = "gray40", alpha = 0.7) +
+    scale_x_continuous(breaks = 1:x_max, limits = c(1, x_max)) +
+    scale_y_continuous(limits = y_limits, breaks = scales::pretty_breaks(n = 6)) +
+    scale_color_manual(values = model_colors) +
+    scale_fill_manual(values = model_colors) +
+    labs(
+      title    = paste0(cohort, ": Time-Dependent Calibration Accuracy"),
+      subtitle = sprintf(
+        "Scaled Brier (IPA) across %d-year follow-up (mean ± 95%% CI); 0 = null model, 1 = perfect",
+        max(brier_metrics$time)
+      ),
+      x        = "Time Since Diagnosis (years)",
+      y        = "Scaled Brier Score (IPA)",
+      color    = "Model",
+      fill     = "Model"
+    ) +
+    get_publication_theme() +
+    theme(
+      plot.caption    = element_text(hjust = 0, size = 9, color = "gray40"),
+      legend.position = if (is.null(legend)) "none" else "top"
+    )
+  
+  if (!is.null(plot_dir)) {
+    if (!dir.exists(plot_dir)) dir.create(plot_dir, recursive = TRUE)
+    ggsave(file.path(plot_dir, "time_dependent_scaled_brier.pdf"), p, width = 8, height = 5)
+    cat(sprintf("  Saved: time_dependent_scaled_brier.pdf \n"))
+  }
+  
+  invisible(p)
+}
 
 
 

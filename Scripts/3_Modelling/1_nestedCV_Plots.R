@@ -25,7 +25,7 @@ install_and_load("openxlsx")
 ################################################################################
 args <- commandArgs(trailingOnly = TRUE)
 
-COHORT_NAME <- "TNBC" # 'TNBC', 'ERpHER2n', 'All'
+COHORT_NAME <- "ERpHER2n" # 'TNBC', 'ERpHER2n', 'All'
 if (length(args) == 1) COHORT_NAME <- args[1]
 
 ################################################################################
@@ -80,8 +80,8 @@ outer_fold_results <- loadRData(INFILE_CV_RESULTS)
 
 # stable features from nCV
 stability_metrics <- outer_fold_results$stability_results$stability_metrics
-stable_genes <- stability_metrics[stability_metrics$selection_freq >= 0.2,]$feature
-length(stable_genes)
+stable_features <- stability_metrics[stability_metrics$selection_freq >= 0.2,]$feature
+length(stable_features)
 ################################################################################
 # DATA LOADING AND PREPROCESSING
 ################################################################################
@@ -136,7 +136,6 @@ encoded_result <- onehot_encode_clinical(clin, CLIN_CATEGORICAL)
 
 clinical_data <- define_competing_risk_outcome(clinical_data)
 
-
 ################################################################################
 # plot nCV selection stability heatmap
 ################################################################################
@@ -150,18 +149,47 @@ p1 <- plot_coxnet_stability_heatmap(
   legend = TRUE,
   plot_dir = current_output_dir
 )
-
+p1
 ################################################################################
 # plot AUC (t) for the three models
 ################################################################################
+
+# p2 <- plot_time_dependent_auc(
+#   perf_results = outer_fold_results$aggregated_perf_results,
+#   cohort       = COHORT_NAME,
+#   x_max        = 8,
+#   legend             = "yes",
+#   plot_dir     = current_output_dir)
+
+# Fixed across all cohorts so manuscript panels are directly comparable
+AUC_YLIMS   <- c(0, 1.1)
+BRIER_YLIMS <- c(-1, 1)   # set after checking your actual pooled range
 
 p2 <- plot_time_dependent_auc(
   perf_results = outer_fold_results$aggregated_perf_results,
   cohort       = COHORT_NAME,
   x_max        = 8,
-  legend             = "yes",
-  plot_dir     = current_output_dir)
+  y_limits     = AUC_YLIMS,
+  legend       = "yes",
+  plot_dir     = current_output_dir
+)
+p2
+################################################################################
+# plot Brier (t) for the three models
+################################################################################
+BRIER_YLIMS <- c(-0.2, 0.2) #er+
+#BRIER_YLIMS <- c(-0.4, 0.4) #tnbc
+BRIER_YLIMS <- c(-0.4, 0.4) #all
 
+p3 <- plot_time_dependent_brier(
+  perf_results = outer_fold_results$aggregated_perf_results,
+  cohort       = COHORT_NAME,
+  x_max        = 8,
+  y_limits     = BRIER_YLIMS,
+  legend       = "yes",
+  plot_dir     = current_output_dir
+)
+p3
 ################################################################################
 # perf table
 ################################################################################
@@ -182,9 +210,9 @@ performance_table <- make_performance_table(
     "cindex",
     "scaled_ibs",
     "auc_5yr",
-    "auc_10yr",
+    "auc_8yr",
     "scaled_brier_5yr",
-    "scaled_brier_10yr"
+    "scaled_brier_8yr"
     )
   },
   outfile = file.path(
