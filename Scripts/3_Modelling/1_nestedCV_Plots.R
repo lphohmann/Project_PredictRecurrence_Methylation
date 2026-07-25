@@ -7,19 +7,18 @@
 ################################################################################
 rm(list=ls())
 setwd("~/PhD_Workspace/Project_PredictRecurrence_Methylation/")
-
-library(readr)          # fast CSV reading
-library(dplyr)          # data manipulation
-library(data.table)     # fast data reading
-library(devtools)
-library(pheatmap)
-library(AnnotationDbi)
-library(org.Hs.eg.db)
-library(clusterProfiler)
-
-#source("./Src/utils_remove.R")
 source("./Src/common_utility_functions.R")
 source("./Src/plotting_functions.R")
+
+install_and_load("readr")          # fast CSV reading
+install_and_load("dplyr")          # data manipulation
+install_and_load("data.table")     # fast data reading
+install_and_load("devtools")
+install_and_load("pheatmap")
+install_and_load("AnnotationDbi")
+install_and_load("org.Hs.eg.db")
+install_and_load("clusterProfiler")
+install_and_load("openxlsx")
 
 ################################################################################
 # COMMAND LINE ARGUMENTS
@@ -53,7 +52,7 @@ dir.create(current_output_dir, recursive = TRUE, showWarnings = FALSE)
 ################################################################################
 
 # Cohort-specific
-ADMIN_CENSORING_CUTOFF <- if (COHORT_NAME == "TNBC") 5.01 else NULL
+ADMIN_CENSORING_CUTOFF <- if (COHORT_NAME == "TNBC") 5.1 else NULL
 EVAL_TIMES             <- if (COHORT_NAME == "TNBC") 1:5 else 1:8
 
 # Clinical variables (final combined model only)
@@ -124,54 +123,19 @@ cat(sprintf(
 # Apply administrative censoring if needed
 if (!is.null(ADMIN_CENSORING_CUTOFF)) {
   clinical_data <- apply_admin_censoring(
-    clinical_data, "RFi_years", "RFi_event", ADMIN_CENSORING_CUTOFF
-  )
+    clinical_data, "RFi_years", "RFi_event", ADMIN_CENSORING_CUTOFF)
   clinical_data <- apply_admin_censoring(
-    clinical_data, "OS_years", "OS_event", ADMIN_CENSORING_CUTOFF
-  )
+    clinical_data, "OS_years", "OS_event", ADMIN_CENSORING_CUTOFF)
 }
 
 clinical_data$LN <- gsub("N\\+", "Np", clinical_data$LN)
 clin <- clinical_data[c(CLIN_CONT, CLIN_CATEGORICAL)]
 clin <- clin[rownames(mvals), , drop = FALSE]
+
 encoded_result <- onehot_encode_clinical(clin, CLIN_CATEGORICAL)
 
-################################################################################
-# COMPETING RISKS OUTCOME DEFINITION
-################################################################################
+clinical_data <- define_competing_risk_outcome(clinical_data)
 
-cat(sprintf("\n========== DEFINING OUTCOMES ==========\n"))
-
-# Create competing risks coding
-# Event = 0: Censored
-# Event = 1: Recurrence (outcome of interest)
-# Event = 2: Death without recurrence (competing risk)
-
-clinical_data$DeathNoR_event <- as.integer(
-  clinical_data$OS_event == 1 & clinical_data$RFi_event == 0
-)
-clinical_data$DeathNoR_years <- clinical_data$OS_years
-
-clinical_data$CompRisk_event_coded <- 0
-clinical_data$CompRisk_event_coded[clinical_data$RFi_event == 1] <- 1
-clinical_data$CompRisk_event_coded[clinical_data$DeathNoR_event == 1] <- 2
-
-clinical_data$time_to_CompRisk_event <- pmin(
-  clinical_data$RFi_years, 
-  clinical_data$DeathNoR_years
-)
-
-# Print outcome summary
-cat(sprintf("Competing risks summary:\n"))
-cat(sprintf("  Censored: %d (%.1f%%)\n", 
-            sum(clinical_data$CompRisk_event_coded == 0),
-            100 * mean(clinical_data$CompRisk_event_coded == 0)))
-cat(sprintf("  RFI events: %d (%.1f%%)\n", 
-            sum(clinical_data$CompRisk_event_coded == 1),
-            100 * mean(clinical_data$CompRisk_event_coded == 1)))
-cat(sprintf("  Death without Recurrence: %d (%.1f%%)\n", 
-            sum(clinical_data$CompRisk_event_coded == 2),
-            100 * mean(clinical_data$CompRisk_event_coded == 2)))
 
 ################################################################################
 # plot nCV selection stability heatmap
@@ -198,86 +162,22 @@ p2 <- plot_time_dependent_auc(
   legend             = "yes",
   plot_dir     = current_output_dir)
 
-
-
 ################################################################################
 # perf table
 ################################################################################
-install_and_load("openxlsx")
-
-make_performance_table <- function(
-    aggregated_perf,
-    metrics,
-    model_order = c("FGR_CLIN", "FGR_MRS", "FGR_COMBINED"),
-    digits = 3,
-    outfile = NULL
-) {
-  
-  model_labels <- c(
-    FGR_CLIN = "Clinical",
-    FGR_MRS = "Methylation",
-    FGR_COMBINED = "Combined"
-  )
-  
-  format_metric <- function(summary_df, metric_name) {
-    
-    row <- summary_df[
-      summary_df$metric == metric_name,
-      ,
-      drop = FALSE
-    ]
-    
-    if (nrow(row) == 0 || is.na(row$mean[1])) {
-      return("-")
-    }
-    
-    sprintf(
-      paste0("%.", digits, "f ± %.", digits, "f"),
-      row$mean[1],
-      row$se[1]
-    )
-  }
-  
-  table_rows <- lapply(model_order, function(model_name) {
-    
-    summary_df <- aggregated_perf[[model_name]]$summary
-    
-    metric_values <- setNames(
-      lapply(metrics, function(metric_name) {
-        format_metric(summary_df, metric_name)
-      }),
-      metrics
-    )
-    
-    data.frame(
-      Model = model_labels[[model_name]],
-      metric_values,
-      check.names = FALSE,
-      stringsAsFactors = FALSE
-    )
-  })
-  
-  result <- do.call(rbind, table_rows)
-  rownames(result) <- NULL
-  
-  if (!is.null(outfile)) {
-    openxlsx::write.xlsx(
-      result,
-      file = outfile,
-      sheetName = "Performance",
-      rowNames = FALSE,
-      overwrite = TRUE
-    )
-    
-    cat("Performance table saved to:", outfile, "\n")
-  }
-  
-  result
-}
 
 performance_table <- make_performance_table(
-  aggregated_perf = aggregated_perf,
-  metrics = ifc(
+  aggregated_perf = outer_fold_results$aggregated_perf_results,
+  metrics = if(COHORT_NAME == "TNBC") { 
+    c(
+    "n_fg_features",
+    "cindex",
+    "scaled_ibs",
+    "auc_5yr",
+    "scaled_brier_5yr"
+    )
+    } else {
+    c(
     "n_fg_features",
     "cindex",
     "scaled_ibs",
@@ -285,14 +185,13 @@ performance_table <- make_performance_table(
     "auc_10yr",
     "scaled_brier_5yr",
     "scaled_brier_10yr"
-  ),
+    )
+  },
   outfile = file.path(
     current_output_dir,
     "model_performance_summary.xlsx"
   )
 )
-
-
 
 print(performance_table, row.names = FALSE)
 
@@ -306,3 +205,4 @@ cat(sprintf("COMPLETED\n"))
 cat(sprintf("Finished:      %s\n", Sys.time()))
 cat(sprintf("Total runtime: %.1f minutes\n", total_runtime))
 cat(paste(rep("=", 80), collapse = ""), "\n")
+

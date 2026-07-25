@@ -28,7 +28,7 @@ install_and_load("fastcmprsk")
 ################################################################################
 args <- commandArgs(trailingOnly = TRUE)
 
-COHORT_NAME <- "TNBC" # 'TNBC', 'ERpHER2n', 'All'
+COHORT_NAME <- "All" # 'TNBC', 'ERpHER2n', 'All'
 if (length(args) == 1) COHORT_NAME <- args[1]
 
 ################################################################################
@@ -52,7 +52,7 @@ dir.create(current_output_dir, recursive = TRUE, showWarnings = FALSE)
 ################################################################################
 # LOGGING
 ################################################################################
-LOGGING <- FALSE
+LOGGING <- TRUE
 
 if (LOGGING) {
   log_path <- file.path(current_output_dir,"run.log")
@@ -71,7 +71,7 @@ VARIANCE_QUANTILE <- 0.75
 ALPHA_GRID        <- c(0.5)
 
 # Cohort-specific
-ADMIN_CENSORING_CUTOFF <- if (COHORT_NAME == "TNBC") 5.01 else NULL
+ADMIN_CENSORING_CUTOFF <- if (COHORT_NAME == "TNBC") 5.1 else NULL
 ADMIN_CENSORING_CUTOFF <- NULL
 EVAL_TIMES             <- if (COHORT_NAME == "TNBC") 1:5 else 1:8
 
@@ -135,54 +135,18 @@ cat(sprintf(
 # Apply administrative censoring if needed
 if (!is.null(ADMIN_CENSORING_CUTOFF)) {
   clinical_data <- apply_admin_censoring(
-    clinical_data, "RFi_years", "RFi_event", ADMIN_CENSORING_CUTOFF
-  )
+    clinical_data, "RFi_years", "RFi_event", ADMIN_CENSORING_CUTOFF)
   clinical_data <- apply_admin_censoring(
-    clinical_data, "OS_years", "OS_event", ADMIN_CENSORING_CUTOFF
-  )
+    clinical_data, "OS_years", "OS_event", ADMIN_CENSORING_CUTOFF)
 }
 
 clinical_data$LN <- gsub("N\\+", "Np", clinical_data$LN)
 clin <- clinical_data[c(CLIN_CONT, CLIN_CATEGORICAL)]
-clin <- clin[rownames(X), , drop = FALSE]
+clin <- clin[rownames(mvals), , drop = FALSE]
+
 encoded_result <- onehot_encode_clinical(clin, CLIN_CATEGORICAL)
 
-################################################################################
-# COMPETING RISKS OUTCOME DEFINITION
-################################################################################
-
-cat(sprintf("\n========== DEFINING OUTCOMES ==========\n"))
-
-# Create competing risks coding
-# Event = 0: Censored
-# Event = 1: Recurrence (outcome of interest)
-# Event = 2: Death without recurrence (competing risk)
-
-clinical_data$DeathNoR_event <- as.integer(
-  clinical_data$OS_event == 1 & clinical_data$RFi_event == 0
-)
-clinical_data$DeathNoR_years <- clinical_data$OS_years
-
-clinical_data$CompRisk_event_coded <- 0
-clinical_data$CompRisk_event_coded[clinical_data$RFi_event == 1] <- 1
-clinical_data$CompRisk_event_coded[clinical_data$DeathNoR_event == 1] <- 2
-
-clinical_data$time_to_CompRisk_event <- pmin(
-  clinical_data$RFi_years, 
-  clinical_data$DeathNoR_years
-)
-
-# Print outcome summary
-cat(sprintf("Competing risks summary:\n"))
-cat(sprintf("  Censored: %d (%.1f%%)\n", 
-            sum(clinical_data$CompRisk_event_coded == 0),
-            100 * mean(clinical_data$CompRisk_event_coded == 0)))
-cat(sprintf("  RFI events: %d (%.1f%%)\n", 
-            sum(clinical_data$CompRisk_event_coded == 1),
-            100 * mean(clinical_data$CompRisk_event_coded == 1)))
-cat(sprintf("  Death without Recurrence: %d (%.1f%%)\n", 
-            sum(clinical_data$CompRisk_event_coded == 2),
-            100 * mean(clinical_data$CompRisk_event_coded == 2)))
+clinical_data <- define_competing_risk_outcome(clinical_data)
 
 # Create survival objects for CoxNet
 y_rfi <- Surv(clinical_data$RFi_years, clinical_data$RFi_event)

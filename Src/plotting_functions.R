@@ -204,13 +204,6 @@ plot_coxnet_stability_heatmap <- function(
       height = height
     )
     
-    ggsave(
-      file.path(plot_dir, "coxnet_stability.png"),
-      p,
-      width = 10,
-      height = height,
-      dpi = 300
-    )
   }
   
   invisible(p)
@@ -268,11 +261,82 @@ plot_time_dependent_auc <- function(perf_results, models = NULL, cohort = NULL,
   if (!is.null(plot_dir)) {
     if (!dir.exists(plot_dir)) dir.create(plot_dir, recursive = TRUE)
     ggsave(file.path(plot_dir, "time_dependent_auc.pdf"), p, width = 8, height = 5)
-    ggsave(file.path(plot_dir, "time_dependent_auc.png"), p, width = 8, height = 5, dpi = 300)
-    cat(sprintf("  Saved: time_dependent_auc.pdf/.png\n"))
+    cat(sprintf("  Saved: time_dependent_auc.pdf \n"))
   }
   
   invisible(p)
+}
+
+
+
+make_performance_table <- function(
+    aggregated_perf,
+    metrics,
+    model_order = c("FGR_CLIN", "FGR_MRS", "FGR_COMBINED"),
+    digits = 3,
+    outfile = NULL
+) {
+  
+  model_labels <- c(
+    FGR_CLIN = "Clinical",
+    FGR_MRS = "Methylation",
+    FGR_COMBINED = "Combined"
+  )
+  
+  format_metric <- function(summary_df, metric_name) {
+    
+    row <- summary_df[
+      summary_df$metric == metric_name,
+      ,
+      drop = FALSE
+    ]
+    
+    if (nrow(row) == 0 || is.na(row$mean[1])) {
+      return("-")
+    }
+    
+    sprintf(
+      paste0("%.", digits, "f ± %.", digits, "f"),
+      row$mean[1],
+      row$se[1]
+    )
+  }
+  
+  table_rows <- lapply(model_order, function(model_name) {
+    
+    summary_df <- aggregated_perf[[model_name]]$summary
+    
+    metric_values <- setNames(
+      lapply(metrics, function(metric_name) {
+        format_metric(summary_df, metric_name)
+      }),
+      metrics
+    )
+    
+    data.frame(
+      Model = model_labels[[model_name]],
+      metric_values,
+      check.names = FALSE,
+      stringsAsFactors = FALSE
+    )
+  })
+  
+  result <- do.call(rbind, table_rows)
+  rownames(result) <- NULL
+  
+  if (!is.null(outfile)) {
+    openxlsx::write.xlsx(
+      result,
+      file = outfile,
+      sheetName = "Performance",
+      rowNames = FALSE,
+      overwrite = TRUE
+    )
+    
+    cat("Performance table saved to:", outfile, "\n")
+  }
+  
+  result
 }
 
 
