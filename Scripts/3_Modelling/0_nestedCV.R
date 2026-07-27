@@ -28,7 +28,7 @@ install_and_load("fastcmprsk")
 ################################################################################
 args <- commandArgs(trailingOnly = TRUE)
 
-COHORT_NAME <- "All" # 'TNBC', 'ERpHER2n', 'All'
+COHORT_NAME <- "TNBC" # 'TNBC', 'ERpHER2n', 'All'
 if (length(args) == 1) COHORT_NAME <- args[1]
 
 ################################################################################
@@ -72,7 +72,6 @@ ALPHA_GRID        <- c(0.5)
 
 # Cohort-specific
 ADMIN_CENSORING_CUTOFF <- if (COHORT_NAME == "TNBC") 5.1 else NULL
-ADMIN_CENSORING_CUTOFF <- NULL
 EVAL_TIMES             <- if (COHORT_NAME == "TNBC") 1:5 else 1:8
 
 # Clinical variables (final combined model only)
@@ -114,7 +113,9 @@ beta_matrix <- load_methylation_data(train_ids,INFILE_METHYLATION)
 
 # Subset beta matrix to predefined CpGs first
 if (!is.null(TRAIN_CPGS)) {
-  beta_matrix <- subset_methylation(beta_matrix, TRAIN_CPGS)
+  cpg_ids <- trimws(readLines(TRAIN_CPGS))
+  cpg_ids <- cpg_ids[cpg_ids != ""]
+  beta_matrix <- subset_methylation(beta_matrix, cpg_ids)
 }
 
 # Convert only the retained CpGs to M-values
@@ -146,7 +147,11 @@ clin <- clin[rownames(mvals), , drop = FALSE]
 
 encoded_result <- onehot_encode_clinical(clin, CLIN_CATEGORICAL)
 
-clinical_data <- define_competing_risk_outcome(clinical_data)
+clinical_data <- define_competing_risk_outcome(clinical_data,
+                                               rfi_event_col = "RFi_event",
+                                               rfi_time_col  = "RFi_years",
+                                               os_event_col  = "OS_event",
+                                               os_time_col   = "OS_years")
 
 # Create survival objects for CoxNet
 y_rfi <- Surv(clinical_data$RFi_years, clinical_data$RFi_event)
@@ -225,8 +230,7 @@ for (fold_idx in 1:N_OUTER_FOLDS) {
   X_train_filtered <- prepare_filtered_features(
     X = X_train,
     vars_preserve = NULL,
-    variance_quantile = VARIANCE_QUANTILE,
-    apply_cox_filter = FALSE)
+    variance_quantile = VARIANCE_QUANTILE)
   
   # PURPOSE: Select features predictive of recurrence
   # Cox proportional hazards with elastic net regularization

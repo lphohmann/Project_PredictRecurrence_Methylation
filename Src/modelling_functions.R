@@ -60,46 +60,34 @@ apply_admin_censoring <- function(df, time_col, event_col, time_cutoff) {
   return(df)
 }
 
-
-# Subset a methylation matrix to CpGs listed in a text file.
-subset_methylation <- function(mval_matrix, cpg_ids_file) {
-  
-  cpg_ids <- trimws(readLines(cpg_ids_file))
-  cpg_ids <- cpg_ids[cpg_ids != ""]
-  valid_cpgs <- cpg_ids[cpg_ids %in% colnames(mval_matrix)]
-  
-  cat(sprintf("Subsetted to %d CpGs (from %d in file)\n", 
-              length(valid_cpgs), length(cpg_ids)))
-  
-  return(mval_matrix[, valid_cpgs, drop = FALSE])
-}
-
-
 # One-hot encode categorical clinical variables.
-onehot_encode_clinical <- function(clin, clin_categorical) {
+onehot_encode_clinical <- function(clin, clin_categorical, fixed_levels = NULL) {
   
-  # Set factor levels for categorical variables
+  levels_used <- list()
+  
   for (var in clin_categorical) {
-    if (var == "LN") {
-      # Ensure N0 is reference, include any other levels present
+    
+    if (!is.null(fixed_levels) && !is.null(fixed_levels[[var]])) {
+      # Deployment: force the exact levels/reference used at training time.
+      # Any category not seen in training becomes NA here.
+      clin[[var]] <- factor(as.character(clin[[var]]), levels = fixed_levels[[var]])
+      
+    } else if (var == "LN") {
       all_levels <- unique(as.character(clin[[var]]))
       ref_first <- c("N0", setdiff(all_levels, "N0"))
       clin[[var]] <- factor(clin[[var]], levels = ref_first)
       
     } else if (var == "NHG") {
-      # Use natural ordering (1, 2, 3, ...)
       all_levels <- sort(unique(as.character(clin[[var]])))
       clin[[var]] <- factor(clin[[var]], levels = all_levels)
       
     } else if (var %in% c("ER", "PR", "HER2")) {
-      # For receptor status: negative as reference
       all_levels <- unique(as.character(clin[[var]]))
       if ("negative" %in% all_levels) {
         ref_first <- c("negative", setdiff(all_levels, "negative"))
       } else if ("0" %in% all_levels) {
         ref_first <- c("0", setdiff(all_levels, "0"))
       } else {
-        # Alphabetical if negative/0 not present
         ref_first <- sort(all_levels)
       }
       clin[[var]] <- factor(clin[[var]], levels = ref_first)
@@ -107,9 +95,10 @@ onehot_encode_clinical <- function(clin, clin_categorical) {
     } else {
       clin[[var]] <- as.factor(clin[[var]])
     }
+    
+    levels_used[[var]] <- levels(clin[[var]])
   }
   
-  # Keep continuous variables as-is
   continuous_vars <- setdiff(colnames(clin), clin_categorical)
   clin_encoded <- if (length(continuous_vars) > 0) {
     clin[, continuous_vars, drop = FALSE]
@@ -117,15 +106,12 @@ onehot_encode_clinical <- function(clin, clin_categorical) {
     data.frame(row.names = rownames(clin))
   }
   
-  # Create dummy variables for each categorical variable
   encoded_cols <- c()
   for (var in clin_categorical) {
     dummy_df <- as.data.frame(model.matrix(
       as.formula(paste("~", var)),
       data = clin
     ))
-    
-    # Remove intercept column
     dummy_df <- dummy_df[, -1, drop = FALSE]
     rownames(dummy_df) <- rownames(clin)
     
@@ -134,11 +120,11 @@ onehot_encode_clinical <- function(clin, clin_categorical) {
   }
   
   return(list(
-    encoded_df = clin_encoded, 
-    encoded_cols = encoded_cols
+    encoded_df   = clin_encoded, 
+    encoded_cols = encoded_cols,
+    levels_used  = levels_used   # NEW: capture levels actually used
   ))
 }
-
 
 ################################################################################
 # 2. FEATURE SELECTION AND PREPROCESSING
@@ -176,108 +162,10 @@ filter_by_variance <- function(X_train, variance_quantile = 0.75) {
   return(X_filtered)
 }
 
-
-# Filter features using univariate Cox regression.
-filter_by_univariate_cox <- function(X_train, y_train, 
-                                     selection_method = "top_n",
-                                     top_n = 5000,
-                                     p_threshold = 0.05) {
-  
-  # Input validation
-  if (ncol(X_train) == 0) {
-    stop("X_train has no columns to filter")
-  }
-  if (!selection_method %in% c("top_n", "p_threshold", "top_proportion")) {
-    stop("selection_method must be 'top_n', 'p_threshold', or 'top_proportion'")
-  }
-  
-  n_features <- ncol(X_train)
-  cat(sprintf("Running univariate Cox regression on %d features...\n", n_features))
-  
-  # Run univariate Cox regression for each feature
-  p_values <- numeric(n_features)
-  names(p_values) <- colnames(X_train)
-  
-  for (i in seq_len(n_features)) {
-    p_values[i] <- tryCatch({
-      # Fit univariate Cox model
-      fit <- coxph(y_train ~ X_train[, i], ties = "efron")
-      # Extract p-value from Wald test
-      summary(fit)$coefficients[1, "Pr(>|z|)"]
-    }, error = function(e) {
-      # If model fails, set p-value to 1 (will be filtered out)
-      1.0
-    })
-    
-    # Progress indicator every 10,000 features
-    if (i %% 10000 == 0) {
-      cat(sprintf("  Processed %d / %d features...\n", i, n_features))
-    }
-  }
-  
-  # Select features based on method
-  if (selection_method == "top_n") {
-    # Keep top N features by p-value
-    n_keep <- min(top_n, n_features)
-    top_indices <- order(p_values)[1:n_keep]
-    keep_features <- names(p_values)[top_indices]
-    
-    cat(sprintf("Keeping top %d features by p-value\n", n_keep))
-    cat(sprintf("  P-value range: %.2e to %.2e\n", 
-                min(p_values[top_indices]), max(p_values[top_indices])))
-    
-  } else if (selection_method == "p_threshold") {
-    # Keep all features with p < threshold
-    keep_features <- names(p_values[p_values < p_threshold])
-    
-    cat(sprintf("Keeping features with p < %.3f: %d features\n", 
-                p_threshold, length(keep_features)))
-    
-  } else if (selection_method == "top_proportion") {
-    # Keep top X% by p-value
-    proportion <- top_n  # Reuse parameter (expects value like 0.1 for top 10%)
-    if (proportion <= 0 || proportion > 1) {
-      stop("For top_proportion method, top_n should be between 0 and 1")
-    }
-    
-    n_keep <- ceiling(n_features * proportion)
-    top_indices <- order(p_values)[1:n_keep]
-    keep_features <- names(p_values)[top_indices]
-    
-    cat(sprintf("Keeping top %.1f%% features by p-value: %d features\n", 
-                proportion * 100, n_keep))
-  }
-  
-  # Handle case where no features pass threshold
-  if (length(keep_features) == 0) {
-    warning("No features passed selection criteria. Keeping top 100 by p-value.")
-    top_indices <- order(p_values)[1:min(100, n_features)]
-    keep_features <- names(p_values)[top_indices]
-  }
-  
-  # Filter matrix
-  X_filtered <- X_train[, keep_features, drop = FALSE]
-  
-  cat(sprintf("After univariate Cox filter: %d features\n", ncol(X_filtered)))
-  
-  return(X_filtered)
-}
-
-
-# Apply variance filtering and optional univariate Cox filtering.
+# Apply variance filtering to features (with optional preserved variables).
 prepare_filtered_features <- function(X, 
                                       vars_preserve = NULL, 
-                                      variance_quantile = 0.75,
-                                      apply_cox_filter = FALSE,
-                                      y_train = NULL,
-                                      cox_selection_method = "top_n",
-                                      cox_top_n = 5000,
-                                      cox_p_threshold = 0.05) {
-  
-  # Input validation
-  if (apply_cox_filter && is.null(y_train)) {
-    stop("y_train must be provided when apply_cox_filter = TRUE")
-  }
+                                      variance_quantile = 0.75) {
   
   # Separate preserved vs filterable features
   if (!is.null(vars_preserve)) {
@@ -296,8 +184,8 @@ prepare_filtered_features <- function(X,
   cat(sprintf("Starting features: %d (preserved: %d, to filter: %d)\n", 
               ncol(X), n_preserved, ncol(X_to_filter)))
   
-  # Step 1: Variance Filtering
-  cat(sprintf("\n--- Step 1: Variance Filtering ---\n"))
+  # Variance Filtering
+  cat(sprintf("\n--- Variance Filtering ---\n"))
   
   if (ncol(X_to_filter) > 0) {
     X_var_filtered <- filter_by_variance(
@@ -309,45 +197,22 @@ prepare_filtered_features <- function(X,
     X_var_filtered <- X_to_filter
   }
   
-  # Step 2: Univariate Cox Filtering (Optional)
-  if (apply_cox_filter && ncol(X_var_filtered) > 0) {
-    cat(sprintf("\n--- Step 2: Univariate Cox Filtering ---\n"))
-    
-    X_cox_filtered <- filter_by_univariate_cox(
-      X_train = X_var_filtered,
-      y_train = y_train,
-      selection_method = cox_selection_method,
-      top_n = cox_top_n,
-      p_threshold = cox_p_threshold
-    )
-  } else {
-    if (apply_cox_filter) {
-      cat("\n--- Step 2: Univariate Cox Filtering ---\n")
-      cat("Skipped (no features after variance filtering)\n")
-    }
-    X_cox_filtered <- X_var_filtered
-  }
-  
   # Combine Filtered and Preserved Features
   if (!is.null(X_preserved) && ncol(X_preserved) > 0) {
-    X_final <- cbind(X_cox_filtered, X_preserved)
+    X_final <- cbind(X_var_filtered, X_preserved)
   } else {
-    X_final <- X_cox_filtered
+    X_final <- X_var_filtered
   }
   
   cat(sprintf("\n========== FILTERING SUMMARY ==========\n"))
   cat(sprintf("Initial features:          %d\n", ncol(X)))
   cat(sprintf("After variance filter:     %d\n", ncol(X_var_filtered)))
-  if (apply_cox_filter) {
-    cat(sprintf("After Cox filter:          %d\n", ncol(X_cox_filtered)))
-  }
   cat(sprintf("Preserved variables:       %d\n", n_preserved))
   cat(sprintf("TOTAL for modeling:        %d\n", ncol(X_final)))
   cat(sprintf("=======================================\n\n"))
   
   return(X_final)
 }
-
 
 # Create aligned training and test splits for nested cross-validation.
 cv_data_prep <- function(X, clinical, train_idx, test_idx) {
@@ -1149,3 +1014,135 @@ assess_finegray_stability_threefg <- function(outer_fold_results, verbose = TRUE
 ################################################################################
 # END OF HELPER FUNCTIONS
 ################################################################################
+
+compute_risk_cutoffs <- function(model, model_data, fgr_data,
+                                 cutoff_time_points) {
+  cutoffs    <- list()
+  diag_rows  <- list()
+  
+  for (t in cutoff_time_points) {
+    risk <- as.numeric(
+      predictRisk(model, newdata = fgr_data, times = t, cause = 1)[, 1]
+    )
+    
+    # plotpredictiveness() draws a plot as a side effect even when you only
+    # want the threshold value — redirect graphics to a null device to suppress it
+    pdf(NULL)
+    threshold <- plotpredictiveness(
+      risk   = risk,
+      marker = risk,
+      status = fgr_data$RFi_event
+    )
+    dev.off()
+    
+    risk_group <- ifelse(risk >= as.numeric(threshold), "High risk", "Low risk")
+    counts     <- table(factor(risk_group, levels = c("High risk", "Low risk")))
+    
+    #cutoffs[[paste0(t, "_year")]] <- threshold
+    cutoffs[[paste0(t, "_year")]] <- unname(as.numeric(threshold))
+    diag_rows[[length(diag_rows) + 1]] <- data.frame(
+      time             = t,
+      threshold_value  = as.numeric(threshold),
+      threshold_pctile = as.numeric(gsub("%", "", names(threshold))),
+      n_high           = as.integer(counts["High risk"]),
+      n_low            = as.integer(counts["Low risk"])
+    )
+  }
+  
+  list(
+    cutoffs     = cutoffs,
+    diagnostics = do.call(rbind, diag_rows)
+  )
+}
+
+
+plotpredictiveness <- function(risk,marker,status){
+  xlim <- c(0,100)
+  breaks = seq(xlim[1], xlim[2], length.out = 5)
+  k <- length(risk)
+  x1<- sort(marker)
+  y1 <- (((1:k)*100)/k)
+  z <- sort(risk)
+  prev<-sum(status)/length(status)
+  Qt<-y1[which.min(abs(z-prev))]
+  Tr<-quantile(x1, Qt/100)
+  plot(y1,z,type='l',xlab="(%)population \n marker Value",ylab="Risk given marker (%)",main="Estimating the predictiveness curve of a continuous biomarker",
+       ylim=c(0,1),axes=FALSE)
+  axis(1,at= c(seq(from=0,to=100,by=20),Qt), label = c(seq(from=0,to=100,by=20),round(Qt, 2)))
+  axis(2,at=seq(from=0,to=1,by=0.2),labels=seq(from=0,to=1,by=0.2)*100,las=2)
+  axis(1,at= c(breaks,Qt), label = round(c(quantile(x1, prob = breaks/100),Tr), 2),pos=-0.26)
+  abline(h=prev,col="blue",lty=2)
+  abline(v=Qt,col="blue",lty=2)
+  return(Threshold=Tr)
+}
+
+calculate_methylation_risk_score <- function(X_data,
+                                             cpg_coefficients,
+                                             scaling_params,
+                                             verbose = TRUE) {
+  
+  # Input validation
+  if (!is.vector(cpg_coefficients) || is.null(names(cpg_coefficients))) {
+    stop("cpg_coefficients must be a named numeric vector")
+  }
+  
+  cpg_names <- names(cpg_coefficients)
+  n_cpgs <- length(cpg_names)
+  
+  # Check that all required CpGs are in the data
+  missing_cpgs <- setdiff(cpg_names, colnames(X_data))
+  if (length(missing_cpgs) > 0) {
+    stop(sprintf("Missing CpGs in X_data: %s", 
+                 paste(missing_cpgs, collapse = ", ")))
+  }
+  
+  # Extract relevant CpGs (in correct order matching coefficients)
+  X_cpgs <- X_data[, cpg_names, drop = FALSE]
+  
+  if (verbose) {
+    cat(sprintf("\n--- Calculating Methylation Risk Score ---\n"))
+    cat(sprintf("  Number of CpGs: %d\n", n_cpgs))
+    cat(sprintf("  Number of samples: %d\n", nrow(X_cpgs)))
+  }
+  
+  # Validate scaling parameters
+  if (is.null(scaling_params$center) || is.null(scaling_params$scale)) {
+    stop("scaling_params must contain 'center' and 'scale' vectors")
+  }
+  
+  # Verify CpG names match
+  if (!all(cpg_names %in% names(scaling_params$center))) {
+    stop("CpG names in coefficients don't match scaling parameters")
+  }
+  
+  # Apply scaling with provided parameters
+  X_cpgs_scaled <- scale(
+    X_cpgs, 
+    center = scaling_params$center[cpg_names],
+    scale = scaling_params$scale[cpg_names]
+  )
+  
+  if (verbose) {
+    cat("  Scaling: Using provided parameters\n")
+  }
+  
+  # Calculate MRS (weighted sum of scaled CpGs)
+  # Ensure coefficients are in same order as columns
+  coefs_ordered <- cpg_coefficients[colnames(X_cpgs_scaled)]
+  
+  # Calculate weighted sum (linear predictor)
+  mrs <- as.vector(as.matrix(X_cpgs_scaled) %*% coefs_ordered)
+  
+  if (verbose) {
+    cat(sprintf("  MRS range: [%.3f, %.3f]\n", 
+                min(mrs, na.rm = TRUE), 
+                max(mrs, na.rm = TRUE)))
+  }
+  
+  return(list(
+    mrs = mrs,
+    input_scaling_params = scaling_params,
+    input_cpg_coefs = cpg_coefficients
+  ))
+}
+

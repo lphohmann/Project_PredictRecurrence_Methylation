@@ -532,3 +532,57 @@ cat(sprintf(
 cat("   variables and majority vote for categorical variables, creating one completed\n")
 cat("   train and one completed test clinical dataset for downstream modelling.\n")
 cat("4. This does not propagate imputation uncertainty into the final model.\n")
+
+
+#######################################################################
+# create group subsets for Training and Test
+#######################################################################
+
+cat("\n=== Creating Subcohort ID Files ===\n")
+
+train_subcohort_dir <- "./Data/Set_definitions/Sample_sets/Train_subcohorts/"
+test_subcohort_dir  <- "./Data/Set_definitions/Sample_sets/Test_subcohorts/"
+
+dir.create(train_subcohort_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(test_subcohort_dir,  recursive = TRUE, showWarnings = FALSE)
+
+# Define the three cohort splits by Group, plus "All" (no filtering)
+subcohort_defs <- list(
+  All      = NULL,             # no filter - keep everyone
+  ERpHER2n = "ER+HER2-",
+  TNBC     = "TNBC"
+)
+
+for (cohort_name in names(subcohort_defs)) {
+  
+  group_label <- subcohort_defs[[cohort_name]]
+  
+  if (is.null(group_label)) {
+    train_subset <- clin.dat.train.imputed
+    test_subset  <- clin.dat.test.imputed
+  } else {
+    train_subset <- clin.dat.train.imputed[clin.dat.train.imputed$Group == group_label, ]
+    test_subset  <- clin.dat.test.imputed[clin.dat.test.imputed$Group == group_label, ]
+  }
+  
+  train_outfile <- file.path(train_subcohort_dir, paste0(cohort_name, "_train_ids.csv"))
+  test_outfile  <- file.path(test_subcohort_dir,  paste0(cohort_name, "_test_ids.csv"))
+  
+  write.table(
+    train_subset$Sample,
+    train_outfile,
+    row.names = FALSE, col.names = FALSE, quote = FALSE
+  )
+  write.table(
+    test_subset$Sample,
+    test_outfile,
+    row.names = FALSE, col.names = FALSE, quote = FALSE
+  )
+  
+  cat(sprintf(
+    "%-10s: train n=%d -> %s | test n=%d -> %s\n",
+    cohort_name,
+    nrow(train_subset), train_outfile,
+    nrow(test_subset),  test_outfile
+  ))
+}

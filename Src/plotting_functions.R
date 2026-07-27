@@ -44,6 +44,8 @@
 #    - aggregate_cv_performance()
 #    - assess_finegray_stability()
 #
+# 7. TEST-SET EVALUATION (performance, calibration, agreement, decision curve)
+#
 ################################################################################
 
 
@@ -209,66 +211,6 @@ plot_coxnet_stability_heatmap <- function(
   invisible(p)
 }
 
-
-# 
-# plot_time_dependent_auc <- function(perf_results, models = NULL, cohort = NULL,
-#                                     legend = NULL, x_max = 10, plot_dir = NULL) {
-#   if (is.null(models)) models <- names(perf_results)
-#   
-#   auc_list <- lapply(models, function(m) {
-#     df     <- perf_results[[m]]$summary
-#     auc_df <- df[grep("^auc_", df$metric), ]
-#     auc_df$time  <- as.numeric(gsub("auc_(\\d+)yr", "\\1", auc_df$metric))
-#     auc_df$model <- m
-#     auc_df
-#   })
-#   auc_metrics <- do.call(rbind, auc_list)
-#   
-#   if (nrow(auc_metrics) == 0) {
-#     warning("No AUC metrics found.")
-#     return(invisible(NULL))
-#   }
-#   
-#   model_colors <- c(
-#     "FGR_MRS"      = "#2166AC",
-#     "FGR_CLIN"     = "#B2182B",
-#     "FGR_COMBINED" = "#1B9E77"
-#   )
-#   
-#   p <- ggplot(auc_metrics, aes(x = time, y = mean, color = model, fill = model)) +
-#     geom_ribbon(aes(ymin = ci_lower, ymax = ci_upper), alpha = 0.15, color = NA) +
-#     geom_line(linewidth = 1.2) +
-#     geom_point(size = 2.5) +
-#     geom_hline(yintercept = 0.5, linetype = "dashed", color = "gray40", alpha = 0.7) +
-#     scale_x_continuous(breaks = 1:x_max, limits = c(1, x_max)) +
-#     scale_y_continuous(limits = c(0, 1.1), breaks = seq(0, 1, 0.1)) +
-#     scale_color_manual(values = model_colors) +
-#     scale_fill_manual(values = model_colors) +
-#     labs(
-#       title    = paste0(cohort, ": Time-Dependent Discrimination"),
-#       subtitle = sprintf("Discrimination across %d-year follow-up (mean ± 95%% CI)", max(auc_metrics$time)),
-#       x        = "Time Since Diagnosis (years)",
-#       y        = "Time-dependent AUC",
-#       color    = "Model",
-#       fill     = "Model"
-#     ) +
-#     get_publication_theme() +
-#     theme(
-#       plot.caption    = element_text(hjust = 0, size = 9, color = "gray40"),
-#       legend.position = if (is.null(legend)) "none" else "top"
-#     )
-#   
-#   if (!is.null(plot_dir)) {
-#     if (!dir.exists(plot_dir)) dir.create(plot_dir, recursive = TRUE)
-#     ggsave(file.path(plot_dir, "time_dependent_auc.pdf"), p, width = 8, height = 5)
-#     cat(sprintf("  Saved: time_dependent_auc.pdf \n"))
-#   }
-#   
-#   invisible(p)
-# }
-
-
-
 make_performance_table <- function(
     aggregated_perf,
     metrics,
@@ -338,14 +280,6 @@ make_performance_table <- function(
   
   result
 }
-
-
-
-
-
-
-
-
 
 
 plot_time_dependent_auc <- function(perf_results, models = NULL, cohort = NULL,
@@ -478,6 +412,690 @@ plot_time_dependent_brier <- function(perf_results, models = NULL, cohort = NULL
   invisible(p)
 }
 
+################################################################################
+# TEST-SET PERFORMANCE EVALUATION
+################################################################################
+
+# Compute AUC/Brier/scaled-Brier/C-index for a single test-set evaluation,
+# shaped identically to aggregate_cv_performance_threefg()'s $summary output
+# so plot_time_dependent_auc(), plot_time_dependent_brier(), and
+# make_performance_table() all work unchanged on the result.
+#
+# Returns a list with:
+#   $per_model  -- named list (one per model) of list(summary = data.frame(...)),
+#                  same shape as aggregate_cv_performance_threefg() output
+#   $score_raw  -- the raw riskRegression::Score() object (used for AUC(t)+CI plots)
+compute_testset_performance <- function(models,               # named list of fitted FGR models
+                                        data,                  # single df: cr_time/cr_event + all predictors
+                                        eval_times,
+                                        cr_time = "time_to_CompRisk_event",
+                                        cr_event = "CompRisk_event_coded",
+                                        n_bootstrap = 200,
+                                        seed = 123,
+                                        verbose = TRUE) {
+  
+  model_names <- names(models)
+  hist_formula <- as.formula(paste0("Hist(", cr_time, ",", cr_event, ") ~ 1"))
+  
+  cat(sprintf("\n=== Test-Set Performance (%d bootstrap reps for scaled Brier / C-index CIs) ===\n",
+              n_bootstrap))
+  
+  # ---- Point estimates: AUC + Brier with analytic (delta-method) CIs ----
+  score_fg <- Score(
+    models,
+    formula = hist_formula,
+    data = data,
+    cause = 1,
+    times = eval_times,
+    metrics = c("auc", "brier"),
+    summary = c("ibs"),
+    se.fit = TRUE,
+    conf.int = 0.95,
+    null.model = TRUE,
+    cens.model = "cox"
+  )
+  brier_null <- score_fg$Brier$score[model == "Null model"]
+  
+  tau <- max(eval_times)
+  cindex_point <- pec::cindex(
+    object = models,
+    formula = hist_formula,
+    data = data,
+    cause = 1,
+    cens.model = "cox",
+    eval.times = tau,
+    pred.times = tau
+  )
+  
+  # ---- Bootstrap for scaled Brier (IPA) and C-index (no analytic SE available) ----
+  set.seed(seed)
+  n <- nrow(data)
+  
+  boot_cindex_mat <- matrix(NA_real_, nrow = n_bootstrap, ncol = length(model_names),
+                            dimnames = list(NULL, model_names))
+  boot_scaled_brier <- setNames(
+    lapply(eval_times, function(t) {
+      matrix(NA_real_, nrow = n_bootstrap, ncol = length(model_names),
+             dimnames = list(NULL, model_names))
+    }),
+    paste0(eval_times, "yr")
+  )
+  
+  for (b in seq_len(n_bootstrap)) {
+    idx <- sample(seq_len(n), n, replace = TRUE)
+    boot_data <- data[idx, , drop = FALSE]
+    
+    boot_score <- tryCatch(
+      Score(models, formula = hist_formula, data = boot_data, cause = 1,
+            times = eval_times, metrics = "brier", null.model = TRUE, cens.model = "cox"),
+      error = function(e) NULL
+    )
+    if (!is.null(boot_score)) {
+      boot_null <- boot_score$Brier$score[model == "Null model"]
+      for (m in model_names) {
+        brier_m <- boot_score$Brier$score[model == m]
+        scaled  <- 1 - (brier_m$Brier / boot_null$Brier)
+        for (t in eval_times) {
+          val <- scaled[brier_m$times == t]
+          if (length(val) == 1) boot_scaled_brier[[paste0(t, "yr")]][b, m] <- val
+        }
+      }
+    }
+    
+    boot_c <- tryCatch(
+      pec::cindex(object = models, formula = hist_formula, data = boot_data,
+                  cause = 1, cens.model = "cox", eval.times = tau, pred.times = tau),
+      error = function(e) NULL
+    )
+    if (!is.null(boot_c)) {
+      for (m in model_names) boot_cindex_mat[b, m] <- boot_c$AppCindex[[m]]
+    }
+    
+    if (verbose && b %% 50 == 0) cat(sprintf("  Bootstrap %d/%d\n", b, n_bootstrap))
+  }
+  
+  # ---- Assemble per-model summary table (same shape as nested-CV aggregation) ----
+  results <- list()
+  
+  for (m in model_names) {
+    auc_m   <- score_fg$AUC$score[model == m]
+    brier_m <- score_fg$Brier$score[model == m]
+    scaled_vals <- 1 - (brier_m$Brier / brier_null$Brier)
+    
+    rows <- list()
+    
+    rows[["cindex"]] <- data.frame(
+      metric = "cindex", mean = cindex_point$AppCindex[[m]],
+      se = sd(boot_cindex_mat[, m], na.rm = TRUE),
+      sd = sd(boot_cindex_mat[, m], na.rm = TRUE),
+      ci_lower = unname(quantile(boot_cindex_mat[, m], 0.025, na.rm = TRUE)),
+      ci_upper = unname(quantile(boot_cindex_mat[, m], 0.975, na.rm = TRUE))
+    )
+    
+    rows[["mean_auc"]] <- data.frame(
+      metric = "mean_auc", mean = mean(auc_m$AUC, na.rm = TRUE),
+      se = NA, sd = NA, ci_lower = NA, ci_upper = NA
+    )
+    
+    ibs_val  <- brier_m[times == max(times), IBS]
+    ibs_null <- brier_null[times == max(times), IBS]
+    
+    rows[["scaled_ibs"]] <- data.frame(
+      metric = "scaled_ibs", mean = 1 - (ibs_val / ibs_null),
+      se = NA, sd = NA, ci_lower = NA, ci_upper = NA
+    )
+    
+    # Raw IBS (matches the "final_ibs" row name used in aggregate_cv_performance_threefg,
+    # required so compare_cv_vs_testset() can match this metric against the nested-CV table)
+    rows[["final_ibs"]] <- data.frame(
+      metric = "final_ibs", mean = ibs_val,
+      se = NA, sd = NA, ci_lower = NA, ci_upper = NA
+    )
+    
+    for (t in eval_times) {
+      rows[[paste0("auc_", t, "yr")]] <- data.frame(
+        metric = paste0("auc_", t, "yr"),
+        mean = auc_m$AUC[auc_m$times == t], se = auc_m$se[auc_m$times == t], sd = NA,
+        ci_lower = auc_m$lower[auc_m$times == t], ci_upper = auc_m$upper[auc_m$times == t]
+      )
+      rows[[paste0("brier_", t, "yr")]] <- data.frame(
+        metric = paste0("brier_", t, "yr"),
+        mean = brier_m$Brier[brier_m$times == t], se = brier_m$se[brier_m$times == t], sd = NA,
+        ci_lower = brier_m$lower[brier_m$times == t], ci_upper = brier_m$upper[brier_m$times == t]
+      )
+      boot_vals <- boot_scaled_brier[[paste0(t, "yr")]][, m]
+      rows[[paste0("scaled_brier_", t, "yr")]] <- data.frame(
+        metric = paste0("scaled_brier_", t, "yr"),
+        mean = scaled_vals[brier_m$times == t],
+        se = sd(boot_vals, na.rm = TRUE), sd = sd(boot_vals, na.rm = TRUE),
+        ci_lower = unname(quantile(boot_vals, 0.025, na.rm = TRUE)),
+        ci_upper = unname(quantile(boot_vals, 0.975, na.rm = TRUE))
+      )
+    }
+    
+    summary_df <- do.call(rbind, rows)
+    rownames(summary_df) <- NULL
+    results[[m]] <- list(summary = summary_df)
+  }
+  
+  return(list(per_model = results, score_raw = score_fg))
+}
 
 
+################################################################################
+# RISK-GROUP CUMULATIVE INCIDENCE PLOT (Aalen-Johansen, by dichotomized group)
+################################################################################
 
+plot_risk_group_cif <- function(fgr_data, time_col, event_col, group_col,
+                                model_label, cohort = NULL, cause = 1,
+                                x_max = 10, plot_dir = NULL) {
+  
+  cat(sprintf("Creating cumulative incidence plot for %s...\n", model_label))
+  
+  ci_fit <- cmprsk::cuminc(
+    ftime   = fgr_data[[time_col]],
+    fstatus = fgr_data[[event_col]],
+    group   = fgr_data[[group_col]]
+  )
+  
+  keep <- grep(paste0(" ", cause, "$"), names(ci_fit), value = TRUE)
+  plot_data <- do.call(rbind, lapply(keep, function(nm) {
+    entry <- ci_fit[[nm]]
+    data.frame(time = entry$time, est = entry$est,
+               group = sub(paste0(" ", cause, "$"), "", nm))
+  }))
+  
+  # Gray's test p-value (row order in $Tests corresponds to cause order)
+  gray_p <- tryCatch(ci_fit$Tests[cause, "pv"], error = function(e) NA)
+  
+  group_colors <- c("High risk" = "#B2182B", "Low risk" = "#2166AC")
+  
+  p <- ggplot(plot_data, aes(x = time, y = est, color = group)) +
+    geom_step(linewidth = 1.1) +
+    scale_x_continuous(breaks = seq(0, x_max, 2), limits = c(0, x_max)) +
+    scale_y_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.2)) +
+    scale_color_manual(values = group_colors) +
+    labs(
+      title    = paste0(cohort, ": ", model_label, " Risk Groups"),
+      subtitle = sprintf("Cumulative incidence (Aalen-Johansen), cause %d | Gray's test p=%.3g",
+                         cause, gray_p),
+      x = "Time Since Diagnosis (years)", y = "Cumulative Incidence", color = "Risk group"
+    ) +
+    get_publication_theme() +
+    theme(legend.position = "top")
+  
+  if (!is.null(plot_dir)) {
+    if (!dir.exists(plot_dir)) dir.create(plot_dir, recursive = TRUE)
+    fname <- paste0("cif_", gsub(" ", "_", tolower(model_label)), ".pdf")
+    ggsave(file.path(plot_dir, fname), p, width = 7, height = 5)
+    cat(sprintf("  Saved: %s\n", fname))
+  }
+  
+  invisible(p)
+}
+
+################################################################################
+# CALIBRATION PLOT -- STRATOS/riskRegression RECOMMENDED METHOD
+# (pseudo-observation-based smoothed curve, per van Geloven et al. 2022 BMJ)
+################################################################################
+plot_calibration_stratos <- function(fgr_data, models, horizon,
+                                     cr_time = "time_to_CompRisk_event",
+                                     cr_event = "CompRisk_event_coded",
+                                     cause = 1, cohort = NULL,
+                                     cens_method = "local",
+                                     plot_dir = NULL, fname = NULL) {
+  # models: named list of fitted FGR model objects, e.g.
+  #   list(Clinical = fgr_CLIN, MRS = fgr_MRS, Combined = fgr_COMBINED)
+  
+  hist_formula <- as.formula(paste0("Hist(", cr_time, ",", cr_event, ") ~ 1"))
+  
+  score_cal <- Score(
+    models,
+    formula = hist_formula,
+    data    = fgr_data,
+    cause   = cause,
+    times   = horizon,
+    plots   = "calibration",
+    metrics = NULL     # AUC/Brier are computed elsewhere -- this call is calibration-only
+  )
+  
+  if (!is.null(plot_dir)) {
+    dir.create(plot_dir, recursive = TRUE, showWarnings = FALSE)
+    if (is.null(fname)) fname <- paste0("calibration_stratos_", horizon, "yr.pdf")
+    pdf(file.path(plot_dir, fname), width = 7, height = 6)
+    on.exit(dev.off())
+  }
+  
+  plotCalibration(
+    score_cal,
+    times       = horizon,
+    cens.method = cens_method,   # Aalen-Johansen-based smoothing, correct for competing risks
+    round       = 2,
+    rug         = TRUE,          # shows distribution of risk estimates along x-axis
+    xlab        = "Estimated risk",
+    ylab        = "Observed outcome proportion"
+  )
+  title(main = sprintf("%sCalibration at year %d",
+                       if (!is.null(cohort)) paste0(cohort, ": ") else "", horizon))
+  
+  invisible(score_cal)
+}
+
+################################################################################
+# RISK-GROUP AGREEMENT (confusion matrix + Cohen's kappa)
+################################################################################
+# Draws to the CURRENT graphics device -- caller manages pdf()/dev.off()/par(mfrow)
+# so multiple panels can share one file.
+plot_risk_agreement <- function(group_a, group_b, label_a, label_b, title_suffix = "") {
+  
+  group_a <- factor(group_a, levels = c("High risk", "Low risk"))
+  group_b <- factor(group_b, levels = c("High risk", "Low risk"))
+  
+  ctab     <- table(A = group_a, B = group_b)
+  n_total  <- sum(ctab)
+  n_agree  <- ctab["High risk", "High risk"] + ctab["Low risk", "Low risk"]
+  p_chance <- sum(rowSums(ctab) / n_total * colSums(ctab) / n_total)
+  kappa    <- (n_agree / n_total - p_chance) / (1 - p_chance)
+  pct_tab  <- prop.table(ctab) * 100
+  
+  cell_cols <- matrix(nrow = 2, ncol = 2)
+  cell_cols[1,1] <- adjustcolor("steelblue", alpha.f = pct_tab[1,1]/100 + 0.15)
+  cell_cols[2,2] <- adjustcolor("steelblue", alpha.f = pct_tab[2,2]/100 + 0.15)
+  cell_cols[1,2] <- adjustcolor("tomato",    alpha.f = pct_tab[1,2]/100 + 0.15)
+  cell_cols[2,1] <- adjustcolor("tomato",    alpha.f = pct_tab[2,1]/100 + 0.15)
+  
+  plot(NULL, xlim = c(0,1), ylim = c(0,1), xaxt = "n", yaxt = "n",
+       xlab = "", ylab = "", bty = "n",
+       main = sprintf("%s\nAgreement = %d/%d | Kappa = %.3f", title_suffix, n_agree, n_total, kappa))
+  
+  for (row in 1:2) {
+    for (col in 1:2) {
+      x_lo <- if (col == 1) 0.15 else 0.50; x_hi <- if (col == 1) 0.50 else 0.85
+      y_lo <- if (row == 1) 0.50 else 0.15; y_hi <- if (row == 1) 0.85 else 0.50
+      rect(x_lo, y_lo, x_hi, y_hi, col = cell_cols[row, col], border = "white", lwd = 2)
+      text((x_lo + x_hi)/2, (y_lo + y_hi)/2, labels = ctab[row, col], cex = 1.6, font = 2)
+    }
+  }
+  text(c(0.325, 0.675), 0.92, c("High risk", "Low risk"), cex = 0.95, font = 2)
+  text(0.5, 0.98, label_b, cex = 1.0, font = 2)
+  text(0.08, c(0.675, 0.325), c("High risk", "Low risk"), cex = 0.95, font = 2, srt = 90)
+  text(0.02, 0.5, label_a, cex = 1.0, font = 2, srt = 90)
+  
+  invisible(list(table = ctab, kappa = kappa))
+}
+
+
+################################################################################
+# EVENT COUNTS BY YEAR (diagnostic: how much info does AUC(t) have per year?)
+################################################################################
+compute_event_counts_by_year <- function(fgr_data, eval_times,
+                                         time_col = "time_to_CompRisk_event",
+                                         event_col = "CompRisk_event_coded") {
+  
+  ec <- data.frame(
+    year = eval_times,
+    cum_recurrences = sapply(eval_times, function(t)
+      sum(fgr_data[[event_col]] == 1 & fgr_data[[time_col]] <= t)),
+    cum_competing = sapply(eval_times, function(t)
+      sum(fgr_data[[event_col]] == 2 & fgr_data[[time_col]] <= t)),
+    still_at_risk = sapply(eval_times, function(t)
+      sum(fgr_data[[time_col]] > t))
+  )
+  ec$recurrences_in_year <- c(ec$cum_recurrences[1], diff(ec$cum_recurrences))
+  ec
+}
+
+
+################################################################################
+# AUC(t) WITH CI RIBBONS + EVENT-COUNT BAR CHART (two-panel diagnostic)
+################################################################################
+plot_auc_with_events <- function(auc_score_df, event_counts, cohort = NULL,
+                                 model_colors = c(FGR_MRS = "#2166AC",
+                                                  FGR_CLIN = "#B2182B",
+                                                  FGR_COMBINED = "#1B9E77"),
+                                 plot_dir = NULL) {
+  
+  auc_df <- merge(auc_score_df, event_counts, by.x = "times", by.y = "year")
+  
+  if (!is.null(plot_dir)) {
+    dir.create(plot_dir, recursive = TRUE, showWarnings = FALSE)
+    pdf(file.path(plot_dir, "auc_with_event_counts.pdf"), width = 9, height = 7)
+    on.exit(dev.off())
+  }
+  
+  par(mfrow = c(2, 1), mar = c(2, 4, 3, 1))
+  
+  plot(NULL, xlim = range(event_counts$year), ylim = c(0, 1),
+       xlab = "", ylab = "AUC", xaxt = "n",
+       main = sprintf("Time-dependent AUC with 95%% CI%s",
+                      if (!is.null(cohort)) paste0(" -- ", cohort) else ""))
+  axis(1, at = event_counts$year)
+  abline(h = 0.5, lty = 3, col = "grey50")
+  
+  for (m in names(model_colors)) {
+    sub <- auc_df[auc_df$model == m, ]
+    if (nrow(sub) == 0) next
+    sub <- sub[order(sub$times), ]
+    polygon(c(sub$times, rev(sub$times)), c(sub$lower, rev(sub$upper)),
+            col = adjustcolor(model_colors[m], alpha.f = 0.15), border = NA)
+    lines(sub$times, sub$AUC, col = model_colors[m], lwd = 2)
+    points(sub$times, sub$AUC, col = model_colors[m], pch = 16)
+  }
+  legend("bottomright", legend = names(model_colors), col = model_colors, lwd = 2, bty = "n")
+  
+  barplot(event_counts$recurrences_in_year, names.arg = event_counts$year,
+          col = "grey70", border = NA,
+          xlab = "Time (years)", ylab = "Recurrences within year",
+          main = "Recurrences occurring in each year")
+}
+
+
+################################################################################
+# OBSERVED vs EXPECTED (O/E) RATIO TABLE
+################################################################################
+compute_oe_table <- function(fgr_data, models, horizons,
+                             time_col = "time_to_CompRisk_event",
+                             event_col = "CompRisk_event_coded", cause = 1) {
+  
+  # Plain-name df to avoid the NSE/formula pitfall with prodlim()
+  plain_df <- data.frame(time = fgr_data[[time_col]], status = fgr_data[[event_col]])
+  overall_fit <- prodlim::prodlim(prodlim::Hist(time, status) ~ 1, data = plain_df)
+  
+  rows <- lapply(horizons, function(t) {
+    obs_t <- as.numeric(predict(overall_fit, cause = cause, times = t, type = "cuminc"))
+    row <- data.frame(time = t, observed = round(obs_t, 3))
+    for (m in names(models)) {
+      pred <- predictRisk(models[[m]], newdata = fgr_data, times = t, cause = cause)
+      exp_val <- mean(pred, na.rm = TRUE)
+      row[[paste0("expected_", m)]] <- round(exp_val, 3)
+      row[[paste0("OE_", m)]]       <- round(obs_t / exp_val, 3)
+    }
+    row
+  })
+  do.call(rbind, rows)
+}
+
+
+################################################################################
+# CIF BY RISK GROUP -- GRID (rows = horizons, cols = models) WITH AT-RISK TABLE
+################################################################################
+plot_cif_grid_with_risktable <- function(fgr_data, models, horizons,
+                                         time_col = "time_to_CompRisk_event",
+                                         event_col = "CompRisk_event_coded",
+                                         group_col_pattern = "group_%s_%dy",
+                                         plot_dir = NULL,
+                                         fname = "cif_risk_groups.pdf") {
+  # models: named vector e.g. c(clin = "Clinical", mrs = "MRS", combined = "Combined")
+  
+  at_risk_counts <- function(times, at_years) sapply(at_years, function(y) sum(times >= y))
+  
+  # Shared y-axis max across all panels
+  y_max <- 0
+  for (t in horizons) {
+    for (mk in names(models)) {
+      gcol <- sprintf(group_col_pattern, mk, t)
+      if (!gcol %in% colnames(fgr_data)) next
+      ci_tmp <- cmprsk::cuminc(ftime = fgr_data[[time_col]], fstatus = fgr_data[[event_col]],
+                               group = fgr_data[[gcol]])
+      y_max <- max(y_max, sapply(ci_tmp[1:2], function(x) max(x$est, na.rm = TRUE)))
+    }
+  }
+  y_max <- ceiling(y_max * 10) / 10
+  
+  if (!is.null(plot_dir)) {
+    dir.create(plot_dir, recursive = TRUE, showWarnings = FALSE)
+    pdf(file.path(plot_dir, fname), width = 10, height = 4.5 * length(horizons))
+    on.exit(dev.off())
+  }
+  
+  n_models <- length(models)
+  layout(matrix(seq_len(length(horizons) * 2 * n_models), nrow = length(horizons) * 2, byrow = TRUE),
+         heights = rep(c(3, 1), length(horizons)))
+  
+  for (t in horizons) {
+    year_ticks <- 0:t
+    
+    for (mk in names(models)) {
+      gcol <- sprintf(group_col_pattern, mk, t)
+      par(mar = c(1, 4, 3, 1))
+      if (!gcol %in% colnames(fgr_data)) { plot.new(); next }
+      
+      counts <- table(factor(fgr_data[[gcol]], levels = c("High risk", "Low risk")))
+      ci <- cmprsk::cuminc(ftime = fgr_data[[time_col]], fstatus = fgr_data[[event_col]],
+                           group = fgr_data[[gcol]])
+      names(ci)[1:2] <- c(sprintf("High (n=%d)", counts["High risk"]),
+                          sprintf("Low  (n=%d)", counts["Low risk"]))
+      
+      plot(ci[1:2], col = c("#B2182B", "#2166AC"), lty = 1:2, lwd = 2,
+           xlim = c(0, t), ylim = c(0, y_max), xaxt = "n", xlab = "",
+           ylab = if (mk == names(models)[1]) "Cumulative incidence" else "",
+           main = sprintf("%s | Year %d", models[mk], t), cex.main = 1.05, wh = c(0, -1))
+      axis(1, at = year_ticks)
+      legend("topleft", legend = names(ci)[1:2], col = c("#B2182B", "#2166AC"),
+             lty = 1:2, lwd = 2, bty = "n", cex = 0.75)
+    }
+    
+    for (mk in names(models)) {
+      gcol <- sprintf(group_col_pattern, mk, t)
+      par(mar = c(2, 4, 0.5, 1))
+      if (!gcol %in% colnames(fgr_data)) { plot.new(); next }
+      
+      high_times <- fgr_data[[time_col]][fgr_data[[gcol]] == "High risk"]
+      low_times  <- fgr_data[[time_col]][fgr_data[[gcol]] == "Low risk"]
+      high_n <- at_risk_counts(high_times, year_ticks)
+      low_n  <- at_risk_counts(low_times,  year_ticks)
+      
+      plot(0, type = "n", xlim = c(0, t), ylim = c(0, 1), axes = FALSE, xlab = "", ylab = "")
+      text(year_ticks, rep(0.75, length(year_ticks)), labels = high_n, cex = 0.7, col = "#B2182B")
+      text(year_ticks, rep(0.25, length(year_ticks)), labels = low_n,  cex = 0.7, col = "#2166AC")
+      text(-0.15 * t, 0.75, "High", cex = 0.7, col = "#B2182B", adj = 1, xpd = TRUE)
+      text(-0.15 * t, 0.25, "Low",  cex = 0.7, col = "#2166AC", adj = 1, xpd = TRUE)
+    }
+  }
+}
+
+
+################################################################################
+# KM BY COMBINED (TWO-MODEL) RISK GROUP OVERLAP
+################################################################################
+plot_km_combined_groups <- function(fgr_data, clinical_full, group_col_a, group_col_b,
+                                    label_a, label_b, outcome_time_col, outcome_event_col,
+                                    outcome_label, title_prefix = NULL) {
+  # Caller wraps this in pdf()/print()/dev.off() since ggsurvplot needs explicit print()
+  
+  grp_a <- fgr_data[[group_col_a]]
+  grp_b <- fgr_data[[group_col_b]]
+  
+  combined_group <- dplyr::case_when(
+    grp_a == "High risk" & grp_b == "High risk" ~ "High-High",
+    grp_a == "High risk" & grp_b == "Low risk"  ~ "High-Low",
+    grp_a == "Low risk"  & grp_b == "High risk" ~ "Low-High",
+    grp_a == "Low risk"  & grp_b == "Low risk"  ~ "Low-Low"
+  )
+  combined_group <- factor(combined_group, levels = c("High-High", "High-Low", "Low-High", "Low-Low"))
+  counts <- table(combined_group)
+  
+  km_df <- data.frame(
+    time  = clinical_full[rownames(fgr_data), outcome_time_col],
+    event = clinical_full[rownames(fgr_data), outcome_event_col],
+    group = combined_group
+  )
+  
+  km_fit <- survival::survfit(survival::Surv(time, event) ~ group, data = km_df)
+  
+  survminer::ggsurvplot(
+    km_fit, data = km_df,
+    palette = c("#b2182b", "#f4a582", "#92c5de", "#2166ac"),
+    legend.labs = sprintf("%s (n=%d)", names(counts), counts),
+    legend.title = paste0(label_a, " - ", label_b),
+    title = paste0(if (!is.null(title_prefix)) paste0(title_prefix, " -- ") else "", outcome_label,
+                   " -- ", label_a, "/", label_b, " risk groups"),
+    xlab = "Time (years)", ylab = outcome_label,
+    conf.int = FALSE, risk.table = TRUE, risk.table.height = 0.25, ggtheme = theme_classic()
+  )
+}
+
+
+################################################################################
+# NESTED CV vs TEST-SET COMPARISON (table + forest-style plot)
+################################################################################
+compare_cv_vs_testset <- function(cv_aggregated_perf, testset_perf, models, metrics,
+                                  plot_dir = NULL, fname = "cv_vs_test_comparison.pdf") {
+  
+  comparison_list <- list()
+  for (m in models) {
+    cv_summary   <- cv_aggregated_perf[[m]]$summary
+    test_summary <- testset_perf[[m]]$summary
+    
+    for (metric_name in metrics) {
+      cv_row   <- cv_summary[cv_summary$metric == metric_name, ]
+      test_row <- test_summary[test_summary$metric == metric_name, ]
+      if (nrow(cv_row) == 0 || nrow(test_row) == 0) next
+      
+      comparison_list[[paste(m, metric_name, sep = "_")]] <- data.frame(
+        model = m, metric = metric_name,
+        cv_mean = round(cv_row$mean, 3), cv_ci_lower = round(cv_row$ci_lower, 3),
+        cv_ci_upper = round(cv_row$ci_upper, 3), test_value = round(test_row$mean, 3),
+        within_cv_ci = test_row$mean >= cv_row$ci_lower & test_row$mean <= cv_row$ci_upper
+      )
+    }
+  }
+  
+  comparison_table <- do.call(rbind, comparison_list)
+  rownames(comparison_table) <- NULL
+  comparison_table$label <- paste(comparison_table$model, comparison_table$metric, sep = " | ")
+  comparison_table <- comparison_table[order(comparison_table$metric, comparison_table$model), ]
+  y_pos <- nrow(comparison_table):1
+  
+  if (!is.null(plot_dir)) {
+    dir.create(plot_dir, recursive = TRUE, showWarnings = FALSE)
+    pdf(file.path(plot_dir, fname), width = 8, height = max(6, nrow(comparison_table) * 0.4))
+    on.exit(dev.off())
+  }
+  
+  par(mar = c(4, 14, 3, 1))
+  plot(NULL, xlim = range(c(comparison_table$cv_ci_lower, comparison_table$cv_ci_upper, comparison_table$test_value)),
+       ylim = c(0.5, nrow(comparison_table) + 0.5), yaxt = "n", ylab = "", xlab = "Metric value",
+       main = "Nested CV (95% CI) vs. Test Set")
+  axis(2, at = y_pos, labels = comparison_table$label, las = 2, cex.axis = 0.7)
+  segments(comparison_table$cv_ci_lower, y_pos, comparison_table$cv_ci_upper, y_pos, col = "grey50", lwd = 2)
+  points(comparison_table$cv_mean, y_pos, pch = 16, col = "grey50", cex = 1.1)
+  points(comparison_table$test_value, y_pos, pch = 18, col = "tomato", cex = 1.4)
+  legend("bottomright", legend = c("CV mean (95% CI)", "Test-set value"),
+         pch = c(16, 18), col = c("grey50", "tomato"), bty = "n", cex = 0.8)
+  
+  cat(sprintf("%d/%d test-set estimates fall within their CV 95%% CI\n",
+              sum(comparison_table$within_cv_ci), nrow(comparison_table)))
+  
+  invisible(comparison_table)
+}
+
+################################################################################
+# DECISION CURVE ANALYSIS (net benefit) -- competing-risks version,
+# following van Geloven et al. 2022 (BMJ), Box 3
+################################################################################
+
+# Net benefit of a single model at a single threshold.
+compute_net_benefit_single <- function(risk_pred, fgr_data, threshold, horizon,
+                                       time_col = "time_to_CompRisk_event",
+                                       event_col = "CompRisk_event_coded", cause = 1) {
+  
+  high_risk <- risk_pred >= threshold
+  p_high    <- mean(high_risk, na.rm = TRUE)
+  
+  if (p_high == 0 || threshold >= 1) return(0)
+  
+  sub <- data.frame(
+    time   = fgr_data[[time_col]][high_risk],
+    status = fgr_data[[event_col]][high_risk]
+  )
+  
+  # Aalen-Johansen cumulative incidence among the "treated" (predicted high-risk) group
+  fit_high <- tryCatch(
+    prodlim::prodlim(prodlim::Hist(time, status) ~ 1, data = sub),
+    error = function(e) NULL
+  )
+  if (is.null(fit_high)) return(NA)
+  
+  obs_high <- as.numeric(predict(fit_high, cause = cause, times = horizon, type = "cuminc"))
+  if (is.na(obs_high)) obs_high <- 0
+  
+  benefit <- obs_high * p_high              # correctly classified as high risk
+  harm    <- (1 - obs_high) * p_high        # incorrectly classified as high risk
+  odds    <- threshold / (1 - threshold)    # harm:benefit weight implied by the threshold
+  
+  benefit - harm * odds
+}
+
+# Full decision curve across a threshold range, for a set of models plus reference curves.
+compute_decision_curve <- function(fgr_data, models, horizon, thresholds = seq(0.01, 0.50, by = 0.01),
+                                   time_col = "time_to_CompRisk_event",
+                                   event_col = "CompRisk_event_coded", cause = 1) {
+  # models: named list of fitted FGR model objects
+  
+  plain_df <- data.frame(time = fgr_data[[time_col]], status = fgr_data[[event_col]])
+  overall_fit <- prodlim::prodlim(prodlim::Hist(time, status) ~ 1, data = plain_df)
+  obs_overall <- as.numeric(predict(overall_fit, cause = cause, times = horizon, type = "cuminc"))
+  
+  rows <- list()
+  
+  for (m in names(models)) {
+    risk_pred <- predictRisk(models[[m]], newdata = fgr_data, times = horizon, cause = cause)
+    for (pt in thresholds) {
+      nb <- compute_net_benefit_single(risk_pred, fgr_data, pt, horizon, time_col, event_col, cause)
+      rows[[length(rows) + 1]] <- data.frame(model = m, threshold = pt, net_benefit = nb)
+    }
+  }
+  
+  # Reference curves: treat all / treat none
+  for (pt in thresholds) {
+    odds <- pt / (1 - pt)
+    nb_treat_all <- obs_overall - (1 - obs_overall) * odds
+    rows[[length(rows) + 1]] <- data.frame(model = "Treat All",  threshold = pt, net_benefit = nb_treat_all)
+    rows[[length(rows) + 1]] <- data.frame(model = "Treat None", threshold = pt, net_benefit = 0)
+  }
+  
+  do.call(rbind, rows)
+}
+
+# Plot the decision curve, matching your project's ggplot aesthetics.
+plot_decision_curve <- function(decision_curve_df, cohort = NULL, horizon = NULL,
+                                model_colors = c("FGR_MRS" = "#2166AC",
+                                                 "FGR_CLIN" = "#B2182B",
+                                                 "FGR_COMBINED" = "#1B9E77"),
+                                y_limits = NULL, plot_dir = NULL, fname = NULL) {
+  
+  ref_colors <- c("Treat All" = "grey40", "Treat None" = "grey70")
+  all_colors <- c(model_colors, ref_colors)
+  
+  plot_data <- decision_curve_df
+  plot_data$model <- factor(plot_data$model, levels = names(all_colors))
+  is_reference <- plot_data$model %in% c("Treat All", "Treat None")
+  
+  if (is.null(y_limits)) {
+    y_limits <- c(max(-0.05, min(plot_data$net_benefit, na.rm = TRUE)),
+                  max(plot_data$net_benefit, na.rm = TRUE) * 1.1)
+  }
+  
+  p <- ggplot(plot_data, aes(x = threshold, y = net_benefit, color = model, linetype = is_reference)) +
+    geom_line(linewidth = 1.1) +
+    scale_linetype_manual(values = c(`TRUE` = "dashed", `FALSE` = "solid"), guide = "none") +
+    scale_color_manual(values = all_colors) +
+    scale_y_continuous(limits = y_limits) +
+    labs(
+      title    = paste0(cohort, ": Decision Curve", if (!is.null(horizon)) paste0(" at ", horizon, " yr") else ""),
+      subtitle = "Net benefit vs. risk threshold (competing-risks corrected)",
+      x        = "Threshold probability", y = "Net benefit", color = "Model"
+    ) +
+    get_publication_theme() +
+    theme(legend.position = "top")
+  
+  if (!is.null(plot_dir)) {
+    dir.create(plot_dir, recursive = TRUE, showWarnings = FALSE)
+    if (is.null(fname)) fname <- paste0("decision_curve_", horizon, "yr.pdf")
+    ggsave(file.path(plot_dir, fname), p, width = 7, height = 5)
+    cat(sprintf("  Saved: %s\n", fname))
+  }
+  
+  invisible(p)
+}

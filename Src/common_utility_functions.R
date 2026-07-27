@@ -82,11 +82,8 @@ load_methylation_data <- function(sample_ids, methylation_path) {
   beta_matrix
 }
 
-
-subset_methylation <- function(mval_matrix, cpg_ids_file) {
+subset_methylation <- function(mval_matrix, cpg_ids) {
   
-  cpg_ids <- trimws(readLines(cpg_ids_file))
-  cpg_ids <- cpg_ids[cpg_ids != ""]
   valid_cpgs <- cpg_ids[cpg_ids %in% colnames(mval_matrix)]
   
   cat(sprintf("Subsetted to %d CpGs (from %d in file)\n", 

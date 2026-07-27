@@ -1,6 +1,6 @@
 #!/usr/bin/env Rscript
 ################################################################################
-# Plotting results for a cohort
+# Plotting results for a cohort after nested CV
 # Author: Lennart Hohmann
 ################################################################################
 # LIBRARIES
@@ -25,7 +25,7 @@ install_and_load("openxlsx")
 ################################################################################
 args <- commandArgs(trailingOnly = TRUE)
 
-COHORT_NAME <- "ERpHER2n" # 'TNBC', 'ERpHER2n', 'All'
+COHORT_NAME <- "All" # 'TNBC', 'ERpHER2n', 'All'
 if (length(args) == 1) COHORT_NAME <- args[1]
 
 ################################################################################
@@ -104,7 +104,9 @@ beta_matrix <- load_methylation_data(train_ids,INFILE_METHYLATION)
 
 # Subset beta matrix to predefined CpGs first
 if (!is.null(TRAIN_CPGS)) {
-  beta_matrix <- subset_methylation(beta_matrix, TRAIN_CPGS)
+  cpg_ids <- trimws(readLines(TRAIN_CPGS))
+  cpg_ids <- cpg_ids[cpg_ids != ""]
+  beta_matrix <- subset_methylation(beta_matrix, cpg_ids)
 }
 
 # Convert only the retained CpGs to M-values
@@ -134,7 +136,11 @@ clin <- clin[rownames(mvals), , drop = FALSE]
 
 encoded_result <- onehot_encode_clinical(clin, CLIN_CATEGORICAL)
 
-clinical_data <- define_competing_risk_outcome(clinical_data)
+clinical_data <- define_competing_risk_outcome(clinical_data,
+                                               rfi_event_col = "RFi_event",
+                                               rfi_time_col  = "RFi_years",
+                                               os_event_col  = "OS_event",
+                                               os_time_col   = "OS_years")
 
 ################################################################################
 # plot nCV selection stability heatmap
@@ -154,16 +160,7 @@ p1
 # plot AUC (t) for the three models
 ################################################################################
 
-# p2 <- plot_time_dependent_auc(
-#   perf_results = outer_fold_results$aggregated_perf_results,
-#   cohort       = COHORT_NAME,
-#   x_max        = 8,
-#   legend             = "yes",
-#   plot_dir     = current_output_dir)
-
-# Fixed across all cohorts so manuscript panels are directly comparable
 AUC_YLIMS   <- c(0, 1.1)
-BRIER_YLIMS <- c(-1, 1)   # set after checking your actual pooled range
 
 p2 <- plot_time_dependent_auc(
   perf_results = outer_fold_results$aggregated_perf_results,
@@ -173,12 +170,11 @@ p2 <- plot_time_dependent_auc(
   legend       = "yes",
   plot_dir     = current_output_dir
 )
-p2
+
 ################################################################################
 # plot Brier (t) for the three models
 ################################################################################
-BRIER_YLIMS <- c(-0.2, 0.2) #er+
-#BRIER_YLIMS <- c(-0.4, 0.4) #tnbc
+
 BRIER_YLIMS <- c(-0.4, 0.4) #all
 
 p3 <- plot_time_dependent_brier(
@@ -189,7 +185,7 @@ p3 <- plot_time_dependent_brier(
   legend       = "yes",
   plot_dir     = current_output_dir
 )
-p3
+
 ################################################################################
 # perf table
 ################################################################################

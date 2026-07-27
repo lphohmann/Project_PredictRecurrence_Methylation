@@ -1,323 +1,241 @@
 #!/usr/bin/env Rscript
 ################################################################################
-# Fine-Gray Model Application to Test Set
+# Applying final model to independent test set
 # Author: Lennart Hohmann
 ################################################################################
 # LIBRARIES
 ################################################################################
-setwd("~/PhD_Workspace/PredictRecurrence/")
+rm(list=ls())
+setwd("~/PhD_Workspace/Project_PredictRecurrence_Methylation/")
+source("./Src/common_utility_functions.R")
+source("./Src/modelling_functions.R")
 
-library(readr)
-library(dplyr)
-library(survival)
-library(cmprsk)
-library(riskRegression)
-library(prodlim)
-library(fastcmprsk)
+install_and_load("readr")
+install_and_load("dplyr")
+install_and_load("data.table")
+install_and_load("riskRegression")
 
-source("./src/finegray_functions.R")
+################################################################################
+# COMMAND LINE ARGUMENTS
+################################################################################
+args <- commandArgs(trailingOnly = TRUE)
+
+COHORT_NAME <- "ERpHER2n"
+if (length(args) == 1) COHORT_NAME <- args[1]
 
 ################################################################################
 # INPUT / OUTPUT
 ################################################################################
-SCRIPT_NAME <- "finegray_TestSet_Application"
-COHORT_NAME <- "ERpHER2n"
+SCRIPT_NAME <- "4_FinalModel_Testset_Predictions"
 
-INFILE_BETA_TEST     <- "./data/train/TestSetSamples_Singlets_betaMatrix_V1_V2_reduced_717459commonCpGs_n2601.RData"
-INFILE_CLINICAL_TEST <- "./data/train/test_clinical.csv"
-INFILE_DEPLOY        <- "./output/FineGray/ERpHER2n/deployment_object.RData"
+INFILE_METHYLATION <- "./Data/Molecular/test_methylation.csv"
+INFILE_CLINICAL    <- "./Data/Clinical/test_clinical.csv"
+INFILE_DEPLOY       <- paste0("./Output/", COHORT_NAME, "/2_FinalModel_Fitting/deployment_object.RData")
 
-EVAL_TIMES <- 1:10
+COHORT_TEST_IDS <- list(
+  TNBC     = "./Data/Set_definitions/Sample_sets/Test_subcohorts/TNBC_test_ids.csv",
+  ERpHER2n = "./Data/Set_definitions/Sample_sets/Test_subcohorts/ERpHER2n_test_ids.csv",
+  All      = "./Data/Set_definitions/Sample_sets/Test_subcohorts/All_test_ids.csv"
+)
 
-current_output_dir <- "./output/FineGray/ERpHER2n/TestSet/"
+current_output_dir <- file.path("./Output", COHORT_NAME, SCRIPT_NAME)
 dir.create(current_output_dir, recursive = TRUE, showWarnings = FALSE)
 
 ################################################################################
-# RUN INFO
+# LOGGING
 ################################################################################
+LOGGING <- TRUE
+
+if (LOGGING) {
+  log_path <- file.path(current_output_dir,"run.log")
+  log_con <- file(log_path, open = "wt")
+  sink(log_con, type = "output", split = TRUE)
+  sink(log_con, type = "message")
+}
+
+################################################################################
+# PARAMETERS
+################################################################################
+ADMIN_CENSORING_CUTOFF <- if (COHORT_NAME == "TNBC") 5.1 else NULL
+EVAL_TIMES             <- if (COHORT_NAME == "TNBC") 1:5 else 1:8
+
+CLIN_CONT        <- c("Age", "Size.mm")
+CLIN_CATEGORICAL <- if (COHORT_NAME == "All") c("NHG", "LN", "ER", "PR", "HER2") else c("NHG", "LN")
+
 start_time <- Sys.time()
-cat(paste(rep("=", 80), collapse = ""), "\n")
-cat(sprintf("%s\n", toupper(SCRIPT_NAME)))
-cat(sprintf("Started:  %s\n", start_time))
-cat(sprintf("Cohort:   %s\n", COHORT_NAME))
-cat(paste(rep("=", 80), collapse = ""), "\n\n")
+cat(sprintf("Started: %s | Cohort: %s\n", start_time, COHORT_NAME))
 
 ################################################################################
 # LOAD DEPLOYMENT OBJECT
 ################################################################################
-cat("========== LOADING DEPLOYMENT OBJECT ==========\n")
-load(INFILE_DEPLOY)
-# deployment_object contains:
-#   mrs_params:      required_cpgs, cpg_coefs, cpg_scaling, mrs_scaling
-#   clinical_params: continuous_vars, categorical_vars, encoded_cols, clinical_scaling
-#   mrs_model:       model, rs_cutoffs
-#   clin_model:      model, rs_cutoffs
-
-CLIN_CONT        <- deployment_object$clinical_params$continuous_vars
-CLIN_CATEGORICAL <- deployment_object$clinical_params$categorical_vars
-rs_cpgs          <- deployment_object$mrs_params$required_cpgs
-
-cat(sprintf("Required CpGs:        %d\n", length(rs_cpgs)))
-cat(sprintf("Continuous clinical:  %s\n", paste(CLIN_CONT, collapse = ", ")))
-cat(sprintf("Categorical clinical: %s\n", paste(CLIN_CATEGORICAL, collapse = ", ")))
+deployment_object <- loadRData(INFILE_DEPLOY)
 
 ################################################################################
-# LOAD AND FILTER TEST DATA
+# LOAD DATA
 ################################################################################
-cat("\n========== LOADING TEST DATA ==========\n")
+test_ids <- read_csv(COHORT_TEST_IDS[[COHORT_NAME]], col_names = FALSE, show_col_types = FALSE)[[1]]
 
-# Clinical
-clinical_test <- read.csv(INFILE_CLINICAL_TEST, stringsAsFactors = FALSE)
-
-clinical_test <- clinical_test[clinical_test$Group == "ER+HER2-", ]
-cat(sprintf("Clinical test samples (ER+HER2-): %d\n", nrow(clinical_test)))
-
-# Methylation
-load(INFILE_BETA_TEST)  # loads beta.matrix.singlet (CpGs x samples)
-colnames(beta.matrix.singlet) <- sub("\\..*$", "", colnames(beta.matrix.singlet))
-beta.matrix.singlet <- t(beta.matrix.singlet)  # now samples x CpGs
-dim(beta.matrix.singlet)
-
-# Align samples: keep only those present in both clinical and methylation
-common_samples <- intersect(clinical_test$Sample, rownames(beta.matrix.singlet))
-clinical_test  <- clinical_test[clinical_test$Sample %in% common_samples, ]
-beta_test       <- beta.matrix.singlet[clinical_test$Sample, rs_cpgs, drop = FALSE]
-
-cat(sprintf("Samples after alignment:          %d\n", nrow(beta_test)))
-cat(sprintf("CpGs extracted:                   %d\n", ncol(beta_test)))
+clinical_full <- load_clinical_data(test_ids, INFILE_CLINICAL)
+beta_matrix   <- load_methylation_data(test_ids, INFILE_METHYLATION)
 
 ################################################################################
-# DEFINE COMPETING RISKS OUTCOME
+# METHYLATION MATRIX
 ################################################################################
-cat("\n========== DEFINING OUTCOMES ==========\n")
+model_cpgs  <- deployment_object$mrs_params$required_cpgs
+beta_matrix <- subset_methylation(beta_matrix, model_cpgs)
+mvals       <- beta_to_m(beta_matrix, beta_threshold = 0.001)
 
-clinical_test$DeathNoR_event <- as.integer(
-  clinical_test$OS_event == 1 & clinical_test$RFi_event == 0
-)
-clinical_test$DeathNoR_years <- clinical_test$OS_years
-
-clinical_test$CompRisk_event_coded <- 0L
-clinical_test$CompRisk_event_coded[clinical_test$RFi_event == 1]        <- 1L
-clinical_test$CompRisk_event_coded[clinical_test$DeathNoR_event == 1]   <- 2L
-
-clinical_test$time_to_CompRisk_event <- pmin(
-  clinical_test$RFi_years,
-  clinical_test$DeathNoR_years
-)
-
-cat(sprintf("Censored:                  %d (%.1f%%)\n",
-            sum(clinical_test$CompRisk_event_coded == 0),
-            100 * mean(clinical_test$CompRisk_event_coded == 0)))
-cat(sprintf("RFI events:                %d (%.1f%%)\n",
-            sum(clinical_test$CompRisk_event_coded == 1),
-            100 * mean(clinical_test$CompRisk_event_coded == 1)))
-cat(sprintf("Death without recurrence:  %d (%.1f%%)\n",
-            sum(clinical_test$CompRisk_event_coded == 2),
-            100 * mean(clinical_test$CompRisk_event_coded == 2)))
-
-
-# #remove
-# clinical_data <- clinical_test
-# cat("\n========== EVENT COUNTS BY YEAR (TRAINING SET) ==========\n")
-# 
-# event_counts_train <- data.frame(
-#   year = EVAL_TIMES,
-#   cum_recurrences   = sapply(EVAL_TIMES, function(t)
-#     sum(clinical_data$CompRisk_event_coded == 1 & clinical_data$time_to_CompRisk_event <= t)),
-#   cum_competing     = sapply(EVAL_TIMES, function(t)
-#     sum(clinical_data$CompRisk_event_coded == 2 & clinical_data$time_to_CompRisk_event <= t)),
-#   still_at_risk     = sapply(EVAL_TIMES, function(t)
-#     sum(clinical_data$time_to_CompRisk_event > t))
-# )
-# 
-# event_counts_train$recurrences_in_year <- c(event_counts_train$cum_recurrences[1],
-#                                             diff(event_counts_train$cum_recurrences))
-# 
-# cat("\n")
-# print(event_counts_train)
-# 
-# cat(sprintf("\nTotal training set N: %d\n", nrow(clinical_data)))
-# cat(sprintf("Max follow-up time (years): %.2f\n", max(clinical_data$time_to_CompRisk_event)))
-# cat(sprintf("Median follow-up time (years): %.2f\n", median(clinical_data$time_to_CompRisk_event)))
-# 
-# quantiles_check <- c(0.25, 0.50, 0.75, 0.90)
-# 
-# followup_quantiles <- data.frame(
-#   quantile = quantiles_check,
-#   test    = quantile(clinical_data$time_to_CompRisk_event, probs = quantiles_check)#,test     = quantile(fgr_data_test$time_to_CompRisk_event, probs = quantiles_check)
-# )
-# cat("\nQuantiles of overall follow-up time (all patients, regardless of event type):\n")
-# print(round(followup_quantiles, 2))
-
+cat(sprintf("Feature matrix: %d samples x %d CpGs\n", nrow(mvals), ncol(mvals)))
 
 ################################################################################
-# TEST SET EVENT BREAKDOWN BY YEAR
+# CLINICAL DATA: outcomes + admin censoring (keep the FULL clinical object)
 ################################################################################
-cat("\n========== TEST SET EVENT BREAKDOWN BY YEAR ==========\n")
+if (!is.null(ADMIN_CENSORING_CUTOFF)) {
+  clinical_full <- apply_admin_censoring(clinical_full, "RFi_years", "RFi_event", ADMIN_CENSORING_CUTOFF)
+  clinical_full <- apply_admin_censoring(clinical_full, "OS_years",  "OS_event",  ADMIN_CENSORING_CUTOFF)
+}
 
-# Safety check: independent test evaluation should only include ER+HER2- samples
-stopifnot(all(clinical_test$Group == "ER+HER2-"))
+clinical_full$LN <- gsub("N\\+", "Np", clinical_full$LN)
+clinical_full <- define_competing_risk_outcome(clinical_full)   # match training script's call signature
 
-event_breakdown <- do.call(rbind, lapply(EVAL_TIMES, function(t) {
-  data.frame(
-    year = t,
-    rfi_events_up_to_year = sum(
-      clinical_test$CompRisk_event_coded == 1 &
-        clinical_test$time_to_CompRisk_event <= t,
-      na.rm = TRUE
-    ),
-    death_without_recurrence_up_to_year = sum(
-      clinical_test$CompRisk_event_coded == 2 &
-        clinical_test$time_to_CompRisk_event <= t,
-      na.rm = TRUE
-    ),
-    censored_up_to_year = sum(
-      clinical_test$CompRisk_event_coded == 0 &
-        clinical_test$time_to_CompRisk_event <= t,
-      na.rm = TRUE
-    ),
-    still_under_observation_after_year = sum(
-      clinical_test$time_to_CompRisk_event > t,
-      na.rm = TRUE
-    )
-  )
-}))
+# Align clinical rows to the methylation matrix's sample order - do this ONCE, explicitly
+stopifnot(all(rownames(mvals) %in% rownames(clinical_full)))
+clinical_full <- clinical_full[rownames(mvals), , drop = FALSE]
 
-cat("\nCumulative test-set event breakdown:\n")
-print(event_breakdown, row.names = FALSE)
+cat(sprintf("Aligned clinical + methylation: %d samples\n", nrow(clinical_full)))
 
 ################################################################################
-# PREPARE METHYLATION FEATURES (MRS)
+# METHYLATION RISK SCORE (MRS) - using frozen training parameters
 ################################################################################
-cat("\n========== PREPARING METHYLATION FEATURES ==========\n")
-
-# Beta -> M-values
-mvals_test <- beta_to_m(beta_test, beta_threshold = 0.001)
-
-# Calculate MRS using deployment object parameters
-mrs_res_test <- calculate_methylation_risk_score(
-  X_data         = mvals_test,
+mrs_res <- calculate_methylation_risk_score(
+  X_data           = mvals,
   cpg_coefficients = deployment_object$mrs_params$cpg_coefs,
   scaling_params   = deployment_object$mrs_params$cpg_scaling,
   verbose          = TRUE
 )
-MRS_test <- mrs_res_test$mrs
 
-# Apply the same standardisation as training (fixed center/scale from training)
-MRS_test <- (MRS_test - deployment_object$mrs_params$mrs_scaling$center) /
+MRS <- (mrs_res$mrs - deployment_object$mrs_params$mrs_scaling$center) /
   deployment_object$mrs_params$mrs_scaling$scale
-cat(sprintf("MRS: mean=%.3f, sd=%.3f (training was mean=0, sd=1)\n",
-            mean(MRS_test), sd(MRS_test)))
+
+cat(sprintf("MRS: mean=%.3f, sd=%.3f (training was mean=0, sd=1)\n", mean(MRS), sd(MRS)))
 
 ################################################################################
-# PREPARE CLINICAL FEATURES
+# CLINICAL PREDICTORS - frozen scaling + frozen factor levels
 ################################################################################
-cat("\n========== PREPARING CLINICAL FEATURES ==========\n")
+clin_predictors <- clinical_full[, c(CLIN_CONT, CLIN_CATEGORICAL), drop = FALSE]
 
-clinical_test$LN <- gsub("N\\+", "Np", clinical_test$LN)
-rownames(clinical_test) <- clinical_test$Sample
-
-clin_test <- clinical_test[, c(CLIN_CONT, CLIN_CATEGORICAL), drop = FALSE]
-
-# Apply training scaling to continuous vars (fixed center/scale — do NOT refit)
-clin_scaling     <- deployment_object$clinical_params$clinical_scaling
-clin_test_scaled <- clin_test
-clin_test_scaled[, CLIN_CONT] <- scale(
-  clin_test[, CLIN_CONT, drop = FALSE],
+# Continuous: frozen center/scale from training
+clin_scaling <- deployment_object$clinical_params$clinical_scaling
+clin_predictors[, CLIN_CONT] <- scale(
+  clin_predictors[, CLIN_CONT, drop = FALSE],
   center = clin_scaling$center,
   scale  = clin_scaling$scale
 )
 
-# One-hot encode using training schema
-encoded_test   <- onehot_encode_clinical(clin_test_scaled, CLIN_CATEGORICAL)
-expected_cols  <- deployment_object$clinical_params$encoded_cols
-
-# Ensure column alignment with training (add missing dummies as 0 if needed)
-missing_cols <- setdiff(expected_cols, colnames(encoded_test$encoded_df))
-if (length(missing_cols) > 0) {
-  cat(sprintf("WARNING: %d dummy columns missing in test data, filling with 0: %s\n",
-              length(missing_cols), paste(missing_cols, collapse = ", ")))
-  encoded_test$encoded_df[, missing_cols] <- 0L
+# Check for categories unseen at training BEFORE forcing levels (would silently drop rows otherwise)
+frozen_levels <- deployment_object$clinical_params$factor_levels
+for (var in CLIN_CATEGORICAL) {
+  unseen <- setdiff(unique(as.character(clin_predictors[[var]])), frozen_levels[[var]])
+  if (length(unseen) > 0) {
+    warning(sprintf(
+      "%s: test set contains categories not seen in training (%s) - these samples will become NA and be DROPPED by model.matrix.",
+      var, paste(unseen, collapse = ", ")
+    ))
+  }
 }
-encoded_test_df <- encoded_test$encoded_df[, expected_cols, drop = FALSE]
+
+# Categorical: force training-time levels/reference, using the updated function
+encoded_result <- onehot_encode_clinical(
+  clin_predictors, CLIN_CATEGORICAL,
+  fixed_levels = frozen_levels
+)
+
+expected_cols <- deployment_object$clinical_params$encoded_cols
+encoded_df    <- encoded_result$encoded_df
+
+missing_cols <- setdiff(expected_cols, colnames(encoded_df))
+if (length(missing_cols) > 0) {
+  cat(sprintf("Filling %d dummy columns absent in test data with 0: %s\n",
+              length(missing_cols), paste(missing_cols, collapse = ", ")))
+  encoded_df[, missing_cols] <- 0L
+}
+encoded_df <- encoded_df[, expected_cols, drop = FALSE]
+
+# model.matrix may have dropped rows with unseen-category NAs - realign everything to what's left
+kept_samples <- rownames(encoded_df)
+if (length(kept_samples) < nrow(clinical_full)) {
+  cat(sprintf("NOTE: %d samples dropped due to unseen categorical values.\n",
+              nrow(clinical_full) - length(kept_samples)))
+}
+
+clinical_full    <- clinical_full[kept_samples, , drop = FALSE]
+clin_predictors  <- clin_predictors[kept_samples, , drop = FALSE]
+MRS              <- MRS[match(kept_samples, rownames(mvals))]
+names(MRS)       <- kept_samples
 
 ################################################################################
 # BUILD MODEL INPUT DATA FRAMES
 ################################################################################
-cat("\n========== BUILDING MODEL INPUT ==========\n")
-
-# Verify row alignment
-stopifnot(identical(rownames(clin_test_scaled), rownames(mvals_test)))
-
-fgr_data_test <- data.frame(
-  time_to_CompRisk_event = clinical_test[rownames(mvals_test), "time_to_CompRisk_event"],
-  CompRisk_event_coded   = clinical_test[rownames(mvals_test), "CompRisk_event_coded"],
-  RFi_event              = clinical_test[rownames(mvals_test), "RFi_event"],
-  RFi_years              = clinical_test[rownames(mvals_test), "RFi_years"],
-  clin_test_scaled[, CLIN_CONT, drop = FALSE],
-  encoded_test_df,
-  MeRS = MRS_test,
-  row.names = rownames(mvals_test)
+fgr_data <- data.frame(
+  time_to_CompRisk_event = clinical_full$time_to_CompRisk_event,
+  CompRisk_event_coded   = clinical_full$CompRisk_event_coded,
+  RFi_event              = clinical_full$RFi_event,
+  RFi_years              = clinical_full$RFi_years,
+  clin_predictors[, CLIN_CONT, drop = FALSE],
+  encoded_df,
+  MeRS = MRS,
+  row.names = kept_samples
 )
 
-fgr_MRS_data_test  <- fgr_data_test[, c("time_to_CompRisk_event", "CompRisk_event_coded", "MeRS")]
-fgr_CLIN_data_test <- fgr_data_test[, c("time_to_CompRisk_event", "CompRisk_event_coded",
-                                        CLIN_CONT, expected_cols)]  # fixed: added CLIN_CONT
+fgr_MRS_data      <- fgr_data[, c("time_to_CompRisk_event", "CompRisk_event_coded", "MeRS")]
+fgr_CLIN_data     <- fgr_data[, c("time_to_CompRisk_event", "CompRisk_event_coded", CLIN_CONT, expected_cols)]
+fgr_COMBINED_data <- fgr_data[, c("time_to_CompRisk_event", "CompRisk_event_coded", CLIN_CONT, expected_cols, "MeRS")]
 
-fgr_COMBINED_data_test <- fgr_data_test[, c("time_to_CompRisk_event", "CompRisk_event_coded",
-                                            CLIN_CONT, expected_cols, "MeRS")]
 ################################################################################
 # APPLY MODELS AND COMPUTE PREDICTIONS
 ################################################################################
-cat("\n========== APPLYING MODELS TO TEST SET ==========\n")
-
-mrs_cutoffs  <- deployment_object$mrs_model$rs_cutoffs
-clin_cutoffs <- deployment_object$clin_model$rs_cutoffs
+mrs_cutoffs      <- deployment_object$mrs_model$rs_cutoffs
+clin_cutoffs     <- deployment_object$clin_model$rs_cutoffs
 combined_cutoffs <- deployment_object$combined_model$rs_cutoffs
 
 for (t in EVAL_TIMES) {
   key <- paste0(t, "_year")
   
-  risk_mrs      <- as.numeric(predictRisk(deployment_object$mrs_model$model,
-                                          newdata = fgr_MRS_data_test,
+  risk_mrs      <- as.numeric(predictRisk(deployment_object$mrs_model$model,      
+                                          newdata = fgr_MRS_data,      
                                           times = t, cause = 1)[, 1])
-  risk_clin     <- as.numeric(predictRisk(deployment_object$clin_model$model,
-                                          newdata = fgr_CLIN_data_test,
+  risk_clin     <- as.numeric(predictRisk(deployment_object$clin_model$model,     
+                                          newdata = fgr_CLIN_data,     
                                           times = t, cause = 1)[, 1])
-  risk_combined <- as.numeric(predictRisk(deployment_object$combined_model$model,
-                                          newdata = fgr_COMBINED_data_test,
+  risk_combined <- as.numeric(predictRisk(deployment_object$combined_model$model, 
+                                          newdata = fgr_COMBINED_data, 
                                           times = t, cause = 1)[, 1])
   
-  fgr_data_test[[paste0("risk_mrs_",      t, "y")]] <- risk_mrs
-  fgr_data_test[[paste0("risk_clin_",     t, "y")]] <- risk_clin
-  fgr_data_test[[paste0("risk_combined_", t, "y")]] <- risk_combined
+  fgr_data[[paste0("risk_mrs_",      t, "y")]] <- risk_mrs
+  fgr_data[[paste0("risk_clin_",     t, "y")]] <- risk_clin
+  fgr_data[[paste0("risk_combined_", t, "y")]] <- risk_combined
   
-  fgr_data_test[[paste0("group_mrs_",      t, "y")]] <- ifelse(risk_mrs      >= mrs_cutoffs[[key]],      "High risk", "Low risk")
-  fgr_data_test[[paste0("group_clin_",     t, "y")]] <- ifelse(risk_clin     >= clin_cutoffs[[key]],     "High risk", "Low risk")
-  fgr_data_test[[paste0("group_combined_", t, "y")]] <- ifelse(risk_combined >= combined_cutoffs[[key]], "High risk", "Low risk")
+  fgr_data[[paste0("group_mrs_",      t, "y")]] <- ifelse(risk_mrs      >= mrs_cutoffs[[key]],      "High risk", "Low risk")
+  fgr_data[[paste0("group_clin_",     t, "y")]] <- ifelse(risk_clin     >= clin_cutoffs[[key]],     "High risk", "Low risk")
+  fgr_data[[paste0("group_combined_", t, "y")]] <- ifelse(risk_combined >= combined_cutoffs[[key]], "High risk", "Low risk")
   
-  cat(sprintf("Year %d | MRS high/low: %d/%d | Clin high/low: %d/%d | Combined high/low: %d/%d\n", t,
-              sum(fgr_data_test[[paste0("group_mrs_",  t, "y")]] == "High risk"),
-              sum(fgr_data_test[[paste0("group_mrs_",  t, "y")]] == "Low risk"),
-              sum(fgr_data_test[[paste0("group_clin_", t, "y")]] == "High risk"),
-              sum(fgr_data_test[[paste0("group_clin_", t, "y")]] == "Low risk"),
-              sum(fgr_data_test[[paste0("group_combined_", t, "y")]] == "High risk"),
-              sum(fgr_data_test[[paste0("group_combined_", t, "y")]] == "Low risk")))
+  cat(sprintf("Year %d | MRS %d/%d | Clin %d/%d | Combined %d/%d (High/Low)\n", t,
+              sum(fgr_data[[paste0("group_mrs_", t, "y")]] == "High risk"), sum(fgr_data[[paste0("group_mrs_", t, "y")]] == "Low risk"),
+              sum(fgr_data[[paste0("group_clin_", t, "y")]] == "High risk"), sum(fgr_data[[paste0("group_clin_", t, "y")]] == "Low risk"),
+              sum(fgr_data[[paste0("group_combined_", t, "y")]] == "High risk"), sum(fgr_data[[paste0("group_combined_", t, "y")]] == "Low risk")))
 }
 
 ################################################################################
-# SAVE PREDICTIONS
+# SAVE
 ################################################################################
-save(fgr_data_test, clinical_test,
-     file = file.path(current_output_dir, "testset_predictions.RData"))
-cat("  - testset_predictions.RData\n")
+save(fgr_data, clinical_full, file = file.path(current_output_dir, "testset_predictions.RData"))
+cat("Saved testset_predictions.RData\n")
 
-################################################################################
-# FINISH
-################################################################################
 total_runtime <- as.numeric(difftime(Sys.time(), start_time, units = "mins"))
-cat(paste(rep("=", 80), collapse = ""), "\n")
-cat(sprintf("PIPELINE COMPLETED\n"))
-cat(sprintf("Finished:      %s\n", Sys.time()))
-cat(sprintf("Total runtime: %.1f minutes\n", total_runtime))
-cat(paste(rep("=", 80), collapse = ""), "\n")
+cat(sprintf("Completed in %.1f minutes\n", total_runtime))
+
+if (LOGGING) {
+  sink(type = "message")
+  sink(type = "output")
+  close(log_con)
+}
