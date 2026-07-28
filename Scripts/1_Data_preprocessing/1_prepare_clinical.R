@@ -15,6 +15,7 @@ install_and_load("mice")
 install_and_load("data.table")
 install_and_load("ggplot2")
 install_and_load("gridExtra")
+install_and_load("openxlsx")
 #----------------------------------------------------------------------
 # input paths
 infile.0 <- "./Data/Set_definitions/Sample_sets/train_ids.csv"
@@ -31,12 +32,25 @@ outfile.1 <- paste0(output.path, "train_clinical.csv")
 outfile.2 <- paste0(output.path, "mice_model.rds")
 outfile.3 <- paste0(output.path, "imputation_diagnostics.pdf")
 outfile.4 <- paste0(output.path, "imputation_stability_check.pdf")
+outfile.5 <- paste0(output.path, "clinical_missingness.xlsx")
 
 #----------------------------------------------------------------------
 # MICE parameters
 N_IMPUTATIONS <- 20
 N_ITERATIONS  <- 10
 SEED          <- 123
+
+################################################################################
+# LOGGING
+################################################################################
+LOGGING <- TRUE
+
+if (LOGGING) {
+  log_path <- file.path(output.path, "1_prepare_clinical_run.log")
+  log_con <- file(log_path, open = "wt")
+  sink(log_con, type = "output", split = TRUE)
+  sink(log_con, type = "message")
+}
 
 #######################################################################
 # Load and prepare clinical data
@@ -152,6 +166,97 @@ print(round(colMeans(is.na(clin.dat.train)) * 100, 2))
 cat("\n=== Missing Data Pattern (Test Set) ===\n")
 print(round(colMeans(is.na(clin.dat.test)) * 100, 2))
 
+#######################################################################
+# Clinical missingness table before imputation
+#######################################################################
+
+clinical_predictors <- c(
+  "ER",
+  "PR",
+  "HER2",
+  "LN",
+  "NHG",
+  "Size.mm",
+  "Age"
+)
+
+clin.dat.overall <- rbind(
+  clin.dat.train,
+  clin.dat.test
+)
+
+format_missing <- function(data, variable) {
+  n_missing <- sum(is.na(data[[variable]]))
+  pct_missing <- 100 * n_missing / nrow(data)
+  
+  sprintf("%d (%.1f%%)", n_missing, pct_missing)
+}
+
+missingness.table <- data.frame(
+  Variable = clinical_predictors,
+  Training = sapply(
+    clinical_predictors,
+    function(x) format_missing(clin.dat.train, x)
+  ),
+  Test = sapply(
+    clinical_predictors,
+    function(x) format_missing(clin.dat.test, x)
+  ),
+  Overall = sapply(
+    clinical_predictors,
+    function(x) format_missing(clin.dat.overall, x)
+  ),
+  stringsAsFactors = FALSE,
+  row.names = NULL
+)
+
+cat("\n=== Clinical Predictor Missingness Before Imputation ===\n")
+print(missingness.table, row.names = FALSE)
+
+openxlsx::write.xlsx(
+  missingness.table,
+  file = outfile.5,
+  sheetName = "Clinical missingness",
+  rowNames = FALSE,
+  overwrite = TRUE
+)
+
+cat("\nMissingness table saved to:", outfile.5, "\n")
+
+format_patients_missing <- function(data, variables) {
+  
+  has_missing <- rowSums(
+    is.na(data[, variables, drop = FALSE])
+  ) > 0
+  
+  sprintf(
+    "%d of %d patients (%.1f%%)",
+    sum(has_missing),
+    nrow(data),
+    100 * mean(has_missing)
+  )
+}
+
+cat("\n=== Patients With Missing Clinical Predictor Data ===\n")
+
+cat(
+  "Training:",
+  format_patients_missing(clin.dat.train, clinical_predictors),
+  "\n"
+)
+
+cat(
+  "Test:",
+  format_patients_missing(clin.dat.test, clinical_predictors),
+  "\n"
+)
+
+cat(
+  "Overall:",
+  format_patients_missing(clin.dat.overall, clinical_predictors),
+  "\n"
+)
+
 # Combine, keeping track of which rows are test rows
 clin.dat.combined <- rbind(clin.dat.train, clin.dat.test)
 is.test <- c(rep(FALSE, nrow(clin.dat.train)), rep(TRUE, nrow(clin.dat.test)))
@@ -162,7 +267,13 @@ is.test <- c(rep(FALSE, nrow(clin.dat.train)), rep(TRUE, nrow(clin.dat.test)))
 
 # Variables to exclude from imputation and from the imputation predictors.
 # We exclude ID and outcomes to avoid outcome leakage into clinical predictors.
-vars_to_exclude <- c("Sample", "OS_years", "OS_event", "RFi_years", "RFi_event")
+vars_to_exclude <- c(
+  "Sample",
+  "OS_years", "OS_event",
+  "RFi_years", "RFi_event",
+  "ROR_score", "ROR_groups",
+  "NCN.PAM50"
+)
 
 # Create predictor matrix
 init <- mice(clin.dat.combined, maxit = 0)
@@ -287,8 +398,17 @@ pool_imputations <- function(imp_list, continuous_vars, categorical_vars) {
   pooled
 }
 
-continuous_vars_all  <- c("Size.mm","ROR_score")
-categorical_vars_all <- c("ER", "PR", "HER2", "LN", "NHG", "NCN.PAM50","ROR_groups")
+continuous_vars_all <- c(
+  "Age",
+  "Size.mm"
+)
+categorical_vars_all <- c(
+  "ER",
+  "PR",
+  "HER2",
+  "LN",
+  "NHG"
+)
 
 continuous_vars_all <- continuous_vars_all[
   continuous_vars_all %in% names(method[method != ""])
@@ -585,4 +705,13 @@ for (cohort_name in names(subcohort_defs)) {
     nrow(train_subset), train_outfile,
     nrow(test_subset),  test_outfile
   ))
+}
+
+################################################################################
+################################################################################
+
+if (LOGGING) {
+  sink(type = "message")
+  sink(type = "output")
+  close(log_con)
 }
