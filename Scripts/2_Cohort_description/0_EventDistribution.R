@@ -18,7 +18,7 @@ install_and_load("ggplot2")
 ################################################################################
 # INPUT / OUTPUT
 ################################################################################
-SCRIPT_NAME <- "5_EventDistribution"
+SCRIPT_NAME <- "0_EventDistribution"
 
 INFILE_CLINICAL_TEST    <- "./Data/Clinical/test_clinical.csv"
 INFILE_CLINICAL_TRAIN   <- "./Data/Clinical/train_clinical.csv"
@@ -108,42 +108,13 @@ process_cohort <- function(clinical_all, cohort_name, id_path, eval_times, set_n
   # DEFINE COMPETING-RISK OUTCOME
   ##############################################################################
   
-  clinical_data$DeathNoR_event <- as.integer(
-    clinical_data$OS_event == 1 &
-      clinical_data$RFi_event == 0
+  clinical_data <- define_competing_risk_outcome(
+    clinical_data = clinical_data,
+    rfi_event_col = "RFi_event",
+    rfi_time_col  = "RFi_years",
+    os_event_col  = "OS_event",
+    os_time_col   = "OS_years"
   )
-  
-  clinical_data$DeathNoR_years <- clinical_data$OS_years
-  
-  clinical_data$CompRisk_event_coded <- 0
-  clinical_data$CompRisk_event_coded[clinical_data$RFi_event == 1] <- 1
-  clinical_data$CompRisk_event_coded[clinical_data$DeathNoR_event == 1] <- 2
-  
-  clinical_data$time_to_CompRisk_event <- pmin(
-    clinical_data$RFi_years,
-    clinical_data$DeathNoR_years
-  )
-  
-  ##############################################################################
-  # OUTCOME SUMMARY
-  ##############################################################################
-  
-  cat("\nCompeting risks summary:\n")
-  cat(sprintf(
-    "  Censored: %d (%.1f%%)\n",
-    sum(clinical_data$CompRisk_event_coded == 0),
-    100 * mean(clinical_data$CompRisk_event_coded == 0)
-  ))
-  cat(sprintf(
-    "  RFI events: %d (%.1f%%)\n",
-    sum(clinical_data$CompRisk_event_coded == 1),
-    100 * mean(clinical_data$CompRisk_event_coded == 1)
-  ))
-  cat(sprintf(
-    "  Death without recurrence: %d (%.1f%%)\n",
-    sum(clinical_data$CompRisk_event_coded == 2),
-    100 * mean(clinical_data$CompRisk_event_coded == 2)
-  ))
   
   ##############################################################################
   # EVENT COUNTS BY YEAR
