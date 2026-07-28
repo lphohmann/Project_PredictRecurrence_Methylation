@@ -38,6 +38,18 @@ dir.create(output.path, showWarnings = FALSE, recursive = TRUE)
 outfile.1 <- paste0(output.path, "train_methylation.csv")
 outfile.2 <- paste0(output.path, "test_methylation.csv")
 
+################################################################################
+# LOGGING
+################################################################################
+LOGGING <- TRUE
+
+if (LOGGING) {
+  log_path <- file.path(output.path, "0_prepare_methylation_run.log")
+  log_con <- file(log_path, open = "wt")
+  sink(log_con, type = "output", split = TRUE)
+  sink(log_con, type = "message")
+}
+
 #----------------------------------------------------------------------
 # Helper functions
 #----------------------------------------------------------------------
@@ -93,7 +105,7 @@ mo.unadjusted <- clean_sample_colnames(
 mo.unadjusted <- add_id_ref(
   mo.unadjusted
 )
-str(mo.unadjusted)
+#str(mo.unadjusted)
 #----------------------------------------------------------------------
 # Load and prepare TNBC n136 batches
 #----------------------------------------------------------------------
@@ -151,7 +163,7 @@ rm(
   tnbc136.batch1,
   tnbc136.batch2
 )
-str(tnbc136.unadjusted)
+#str(tnbc136.unadjusted)
 #----------------------------------------------------------------------
 # Load and prepare TNBC n235 cohort
 #----------------------------------------------------------------------
@@ -330,6 +342,104 @@ if (length(missing.ids) > 0) {
 }
 
 #----------------------------------------------------------------------
+# Summarize newly generated versus published cases
+#----------------------------------------------------------------------
+
+# Sample IDs contributed by each source after removing ID_REF
+source.ids <- list(
+  MO = setdiff(colnames(mo.toadd), "ID_REF"),
+  TNBC = setdiff(colnames(tnbc.toadd), "ID_REF"),
+  `ER+HER2-` = setdiff(colnames(erpher2n.toadd), "ID_REF"),
+  Singlet = setdiff(colnames(singlet.toadd), "ID_REF")
+)
+
+# Create one source label per selected sample
+sample.source <- data.frame(
+  Sample = unlist(source.ids, use.names = FALSE),
+  Source = rep(names(source.ids), lengths(source.ids)),
+  stringsAsFactors = FALSE
+)
+
+# MO + singlet cases are newly generated; all other cases originate from published studies
+sample.source$Case_origin <- ifelse(
+  sample.source$Source %in% c("MO", "Singlet"),
+  "New cases (MO cohort)",
+  "Published studies"
+)
+
+# Add final train/test assignment
+sample.source$Set <- ifelse(
+  sample.source$Sample %in% train.ids,
+  "Train",
+  ifelse(
+    sample.source$Sample %in% test.ids,
+    "Test",
+    NA_character_
+  )
+)
+
+# Keep only samples included in the final train/test definitions
+sample.source <- sample.source[
+  !is.na(sample.source$Set),
+  ,
+  drop = FALSE
+]
+
+# Ensure consistent display order
+sample.source$Case_origin <- factor(
+  sample.source$Case_origin,
+  levels = c("Published studies", "New cases (MO cohort)")
+)
+
+sample.source$Set <- factor(
+  sample.source$Set,
+  levels = c("Train", "Test")
+)
+
+cat("\n")
+cat(paste(rep("=", 70), collapse = ""), "\n")
+cat("CASE ORIGIN SUMMARY\n")
+cat(paste(rep("=", 70), collapse = ""), "\n")
+
+# Overall numbers, regardless of train/test allocation
+overall.origin <- table(sample.source$Case_origin)
+
+cat("\nOverall cohort:\n")
+cat(
+  "Published-study cases:",
+  as.integer(overall.origin["Published studies"]),
+  "\n"
+)
+cat(
+  "New cases from MO cohort:",
+  as.integer(overall.origin["New cases (MO cohort)"]),
+  "\n"
+)
+cat(
+  "Total cases:",
+  nrow(sample.source),
+  "\n"
+)
+
+# Train/test allocation
+origin.by.set <- table(
+  Origin = sample.source$Case_origin,
+  Set = sample.source$Set
+)
+
+cat("\nCases by origin and train/test allocation:\n")
+print(addmargins(origin.by.set))
+
+# More detailed breakdown by original data source
+source.by.set <- table(
+  Source = sample.source$Source,
+  Set = sample.source$Set
+)
+
+cat("\nDetailed source breakdown by train/test allocation:\n")
+print(addmargins(source.by.set))
+
+#----------------------------------------------------------------------
 # Find CpGs shared by all source matrices
 #----------------------------------------------------------------------
 
@@ -486,3 +596,12 @@ fwrite(
 cat("\nFiles saved:\n")
 cat(outfile.1, "\n")
 cat(outfile.2, "\n")
+
+################################################################################
+################################################################################
+
+if (LOGGING) {
+  sink(type = "message")
+  sink(type = "output")
+  close(log_con)
+}
