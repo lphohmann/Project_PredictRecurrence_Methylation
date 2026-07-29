@@ -106,13 +106,29 @@ plot_time_dependent_auc(perf$per_model, cohort = COHORT_NAME, x_max = max(EVAL_T
                         legend = "yes", plot_dir = current_output_dir)
 plot_time_dependent_brier(perf$per_model, cohort = COHORT_NAME, x_max = max(EVAL_TIMES),
                           legend = "yes", plot_dir = current_output_dir)
+# 
+# performance_table <- make_performance_table(
+#   aggregated_perf = perf$per_model,
+#   metrics = c("cindex", "scaled_ibs", paste0("auc_", RISK_GROUP_HORIZONS[1], "yr"),
+#               paste0("scaled_brier_", RISK_GROUP_HORIZONS[1], "yr")),
+#   outfile = file.path(current_output_dir, "testset_performance_summary.xlsx")
+# )
+# print(performance_table, row.names = FALSE)
 
 performance_table <- make_performance_table(
   aggregated_perf = perf$per_model,
-  metrics = c("cindex", "scaled_ibs", paste0("auc_", RISK_GROUP_HORIZONS[1], "yr"),
-              paste0("scaled_brier_", RISK_GROUP_HORIZONS[1], "yr")),
-  outfile = file.path(current_output_dir, "testset_performance_summary.xlsx")
+  metrics = c(
+    "cindex",
+    "scaled_ibs",
+    paste0("auc_", RISK_GROUP_HORIZONS, "yr"),
+    paste0("scaled_brier_", RISK_GROUP_HORIZONS, "yr")
+  ),
+  outfile = file.path(
+    current_output_dir,
+    "testset_performance_summary.xlsx"
+  )
 )
+
 print(performance_table, row.names = FALSE)
 
 ################################################################################

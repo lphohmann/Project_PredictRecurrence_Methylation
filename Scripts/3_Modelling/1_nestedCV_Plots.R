@@ -25,7 +25,7 @@ install_and_load("openxlsx")
 ################################################################################
 args <- commandArgs(trailingOnly = TRUE)
 
-COHORT_NAME <- "All" # 'TNBC', 'ERpHER2n', 'All'
+COHORT_NAME <- "TNBC" # 'TNBC', 'ERpHER2n', 'All'
 if (length(args) == 1) COHORT_NAME <- args[1]
 
 ################################################################################
