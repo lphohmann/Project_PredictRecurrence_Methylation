@@ -174,7 +174,7 @@ MRS              <- MRS[match(kept_samples, rownames(mvals))]
 names(MRS)       <- kept_samples
 
 ################################################################################
-# BUILD MODEL INPUT DATA FRAMES
+# BUILD MODEL INPUT DATA FRAME
 ################################################################################
 fgr_data <- data.frame(
   time_to_CompRisk_event = clinical_full$time_to_CompRisk_event,
@@ -228,8 +228,11 @@ for (t in EVAL_TIMES) {
 ################################################################################
 # SAVE
 ################################################################################
-save(fgr_data, clinical_full, file = file.path(current_output_dir, "testset_predictions.RData"))
-cat("Saved testset_predictions.RData\n")
+# Only fgr_data is persisted -- clinical_full is cheap to reload directly from
+# source (load_clinical_data()) whenever a downstream script needs columns
+# that aren't duplicated into fgr_data (e.g. ROR_score/ROR_groups).
+save(fgr_data, file = file.path(current_output_dir, "testset_predictions.RData"))
+cat("Saved testset_predictions.RData (fgr_data only)\n")
 
 total_runtime <- as.numeric(difftime(Sys.time(), start_time, units = "mins"))
 cat(sprintf("Completed in %.1f minutes\n", total_runtime))

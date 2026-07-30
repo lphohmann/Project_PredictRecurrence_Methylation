@@ -144,6 +144,12 @@ clinical_data <- define_competing_risk_outcome(clinical_data,
 # plot what?
 ################################################################################
 
+# Methylation feature stability across cross-validation folds
+
+# numers for each cohort: 
+
+# overlap between cohorts:
+
 
 ################################################################################
 # CLEANUP AND FINISH

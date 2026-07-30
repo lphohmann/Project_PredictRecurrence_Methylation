@@ -155,7 +155,51 @@ p1 <- plot_coxnet_stability_heatmap(
   legend = TRUE,
   plot_dir = current_output_dir
 )
-p1
+
+# Methylation feature stability across cross-validation folds
+
+# overlap between cohorts:
+CV_RESULT_FILES <- c(
+  TNBC     = "./Output/TNBC/0_nestedCV/outer_fold_results.RData",
+  ERpHER2n = "./Output/ERpHER2n/0_nestedCV/outer_fold_results.RData",
+  All      = "./Output/All/0_nestedCV/outer_fold_results.RData"
+)
+
+get_stable_cpgs <- function(result_file, min_freq) {
+  
+  result_object <- loadRData(result_file)
+  stability_df  <- result_object$stability_results$stability_metrics
+  
+  required_cols <- c("feature", "selection_freq")
+  missing_cols  <- setdiff(required_cols, colnames(stability_df))
+  
+  if (length(missing_cols) > 0) {
+    stop(
+      "Missing columns in stability table from ",
+      result_file,
+      ": ",
+      paste(missing_cols, collapse = ", ")
+    )
+  }
+  
+  stability_df |>
+    dplyr::filter(selection_freq >= min_freq) |>
+    dplyr::arrange(dplyr::desc(selection_freq)) |>
+    dplyr::pull(feature) |>
+    unique()
+}
+
+lapply(
+  stable_cpg_sets_04,
+  length
+)
+#$TNBC [1] 0
+#$ERpHER2n [1] 58
+#$All [1] 71
+
+length(intersect(stable_cpg_sets_04$All, stable_cpg_sets_04$ERpHER2n)) #17
+
+
 ################################################################################
 # plot AUC (t) for the three models
 ################################################################################
