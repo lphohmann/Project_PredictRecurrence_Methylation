@@ -189,6 +189,25 @@ get_stable_cpgs <- function(result_file, min_freq) {
     unique()
 }
 
+stable_cpg_sets_02 <- lapply(
+  CV_RESULT_FILES,
+  get_stable_cpgs,
+  min_freq = 0.20
+)
+lapply(
+  stable_cpg_sets_02,
+  length
+)
+#$TNBC [1] 10
+#$ERpHER2n [1] 224
+#$All [1] 263
+
+stable_cpg_sets_04 <- lapply(
+  CV_RESULT_FILES,
+  get_stable_cpgs,
+  min_freq = 0.40
+)
+
 lapply(
   stable_cpg_sets_04,
   length
@@ -198,6 +217,13 @@ lapply(
 #$All [1] 71
 
 length(intersect(stable_cpg_sets_04$All, stable_cpg_sets_04$ERpHER2n)) #17
+
+# for manuscript check overlap erpher2n
+#INFILE_DEPLOY  <- paste0("./Output/ERpHER2n/2_FinalModel_Fitting/deployment_object.RData")
+#deployment_object <- loadRData(INFILE_DEPLOY)
+#length(deployment_object$mrs_params$required_cpgs) 150
+#length(intersect(deployment_object$mrs_params$required_cpgs,stable_cpg_sets_04$ERpHER2n)) #50
+#length(intersect(deployment_object$mrs_params$required_cpgs,stable_cpg_sets_02$ERpHER2n)) #103
 
 
 ################################################################################

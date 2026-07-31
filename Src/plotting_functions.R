@@ -661,15 +661,58 @@ plot_risk_group_cif <- function(data, time_col, event_col, group_col,
 # CALIBRATION PLOT -- STRATOS/riskRegression RECOMMENDED METHOD
 # (pseudo-observation-based smoothed curve, per van Geloven et al. 2022 BMJ)
 ################################################################################
+# plot_calibration_stratos <- function(data, models, horizon,
+#                                      cr_time = "time_to_CompRisk_event",
+#                                      cr_event = "CompRisk_event_coded",
+#                                      cause = 1, cohort = NULL,
+#                                      cens_method = "local",
+#                                      plot_dir = NULL, fname = NULL) {
+#   # models: named list of fitted FGR model objects, e.g.
+#   #   list(Clinical = fgr_CLIN, MRS = fgr_MRS, Combined = fgr_COMBINED)
+#   
+#   hist_formula <- as.formula(paste0("Hist(", cr_time, ",", cr_event, ") ~ 1"))
+#   
+#   score_cal <- Score(
+#     models,
+#     formula = hist_formula,
+#     data    = data,
+#     cause   = cause,
+#     times   = horizon,
+#     plots   = "calibration",
+#     metrics = NULL     # AUC/Brier are computed elsewhere -- this call is calibration-only
+#   )
+#   
+#   if (!is.null(plot_dir)) {
+#     dir.create(plot_dir, recursive = TRUE, showWarnings = FALSE)
+#     if (is.null(fname)) fname <- paste0("calibration_stratos_", horizon, "yr.pdf")
+#     pdf(file.path(plot_dir, fname), width = 7, height = 6)
+#     on.exit(dev.off())
+#   }
+#   
+#   plotCalibration(
+#     score_cal,
+#     times       = horizon,
+#     cens.method = cens_method,   # Aalen-Johansen-based smoothing, correct for competing risks
+#     round       = 2,
+#     rug         = TRUE,          # shows distribution of risk estimates along x-axis
+#     xlab        = "Estimated risk",
+#     ylab        = "Observed outcome proportion"
+#   )
+#   title(main = sprintf("%sCalibration at year %d",
+#                        if (!is.null(cohort)) paste0(cohort, ": ") else "", horizon))
+#   
+#   invisible(score_cal)
+# }
+
 plot_calibration_stratos <- function(data, models, horizon,
                                      cr_time = "time_to_CompRisk_event",
                                      cr_event = "CompRisk_event_coded",
                                      cause = 1, cohort = NULL,
                                      cens_method = "local",
-                                     plot_dir = NULL, fname = NULL) {
-  # models: named list of fitted FGR model objects, e.g.
-  #   list(Clinical = fgr_CLIN, MRS = fgr_MRS, Combined = fgr_COMBINED)
-  
+                                     plot_dir = NULL, fname = NULL,
+                                     model_cols = c(Clinical = "black",
+                                                    MRS = "#E1A93E",
+                                                    Combined = "#5AA9E6")) {
   hist_formula <- as.formula(paste0("Hist(", cr_time, ",", cr_event, ") ~ 1"))
   
   score_cal <- Score(
@@ -679,7 +722,7 @@ plot_calibration_stratos <- function(data, models, horizon,
     cause   = cause,
     times   = horizon,
     plots   = "calibration",
-    metrics = NULL     # AUC/Brier are computed elsewhere -- this call is calibration-only
+    metrics = NULL
   )
   
   if (!is.null(plot_dir)) {
@@ -689,21 +732,43 @@ plot_calibration_stratos <- function(data, models, horizon,
     on.exit(dev.off())
   }
   
+  layout(matrix(c(1, 2), nrow = 2), heights = c(3, 1))
+  
+  par(mar = c(0, 4.5, 4, 2) + 0.1)
   plotCalibration(
     score_cal,
     times       = horizon,
-    cens.method = cens_method,   # Aalen-Johansen-based smoothing, correct for competing risks
+    cens.method = cens_method,
     round       = 2,
-    rug         = TRUE,          # shows distribution of risk estimates along x-axis
-    xlab        = "Estimated risk",
-    ylab        = "Observed outcome proportion"
+    rug         = FALSE,
+    xlab        = "",
+    ylab        = "Observed outcome proportion",
+    xaxt        = "n"          # top panel's own axis fully suppressed
   )
   title(main = sprintf("%sCalibration at year %d",
                        if (!is.null(cohort)) paste0(cohort, ": ") else "", horizon))
   
+  risks <- lapply(models, function(m) predictRisk(m, newdata = data, times = horizon, cause = cause))
+  
+  breaks <- seq(0, 1, length.out = 31)
+  hist_counts <- lapply(risks, function(r) hist(r, breaks = breaks, plot = FALSE))
+  y_max <- max(sapply(hist_counts, function(h) max(h$counts)))
+  
+  par(mar = c(4, 4.5, 0, 2) + 0.1)
+  plot(NULL, xlim = c(0, 1), ylim = c(0, y_max),
+       xlab = "Estimated risk", ylab = "Count", xaxt = "n")
+  for (nm in names(models)) {
+    lines(hist_counts[[nm]]$mids, hist_counts[[nm]]$counts,
+          col = model_cols[nm], lwd = 2, type = "s")
+  }
+  #legend("topright", legend = names(models), col = model_cols, lwd = 2, bty = "n")
+  
+  # single shared axis, drawn only here, matching plotCalibration's own
+  # tick positions (0/0.25/0.5/0.75/1) and "%" label style
+  axis(1, at = seq(0, 1, 0.25), labels = paste0(seq(0, 100, 25), " %"))
+  
   invisible(score_cal)
 }
-
 ################################################################################
 # RISK-GROUP AGREEMENT (confusion matrix + Cohen's kappa)
 ################################################################################
