@@ -358,4 +358,114 @@ if ("ROR_score" %in% colnames(clinical_full) && all(rownames(fgr_data) %in% rown
   cat("  'ROR_score'/'ROR_groups' not found or sample IDs don't match -- skipping ROR agreement/KM/forest plots.\n")
 }
 
+
+
+###
+
+################################################################################
+# CORRELATION OF PREDICTED RISKS ACROSS MODELS (TEST SET)
+################################################################################
+library(ggplot2)
+library(patchwork)
+
+plot_risk_correlation <- function(data, models, horizon, cause = 1,
+                                  method = "pearson", cohort = NULL) {
+  risk_mat <- sapply(models, function(m) {
+    predictRisk(m, newdata = data, times = horizon, cause = cause)
+  })
+  colnames(risk_mat) <- names(models)
+  
+  cor_mat <- cor(risk_mat, method = method, use = "pairwise.complete.obs")
+  cor_df <- as.data.frame(as.table(cor_mat))
+  names(cor_df) <- c("Model1", "Model2", "Correlation")
+  
+  p <- ggplot(cor_df, aes(x = Model1, y = Model2, fill = Correlation)) +
+    geom_tile(color = "white", linewidth = 0.8) +
+    geom_text(aes(label = sprintf("%.2f", Correlation)), size = 5) +
+    scale_fill_gradient2(low = "#2166AC", mid = "white", high = "#B2182B",
+                         midpoint = 0.5, limits = c(0, 1)) +
+    coord_fixed() +
+    labs(title = sprintf("%d-year", horizon),
+         x = NULL, y = NULL, fill = paste0(tools::toTitleCase(method), "\nr")) +
+    theme_minimal(base_size = 13) +
+    theme(panel.grid = element_blank(), axis.text = element_text(color = "black"))
+  
+  list(plot = p, cor_mat = cor_mat)
+}
+
+# build one panel per horizon, combine into a single 1x2 figure, save once
+cor_results <- lapply(RISK_GROUP_HORIZONS, function(t) {
+  plot_risk_correlation(fgr_data, models_labeled, horizon = t, method= "spearman",
+                        cohort = COHORT_NAME)
+})
+
+cor_panels <- lapply(cor_results, `[[`, "plot")
+
+combined_cor_plot <- wrap_plots(cor_panels, nrow = 1) +
+  plot_annotation(
+    title = sprintf("%sPredicted risk correlation across models",
+                    if (!is.null(COHORT_NAME)) paste0(COHORT_NAME, ": ") else ""),
+    theme = theme(plot.title = element_text(size = 14, face = "bold"))
+  ) +
+  plot_layout(guides = "collect")
+
+#dir.create(current_output_dir, recursive = TRUE, showWarnings = FALSE)
+ggsave(file.path(current_output_dir, "risk_correlation_5y_8y.pdf"),
+       combined_cor_plot, width = 9, height = 4.5)
+print(combined_cor_plot)
+
+# named list of correlation matrices, e.g. cor_matrices[["5"]], cor_matrices[["8"]]
+cor_matrices <- setNames(lapply(cor_results, `[[`, "cor_mat"),
+                         as.character(RISK_GROUP_HORIZONS))
+
+################################################################################
+# COEFFICIENT PLOT -- COMBINED MODEL (to show MeRS dominance)
+################################################################################
+extract_fgr_coefs <- function(fgr_model) {
+  crr_fit <- fgr_model$crrFit
+  est <- crr_fit$coef
+  se  <- sqrt(diag(crr_fit$var))
+  data.frame(term = names(est), estimate = est, se = se,
+             conf.low = est - 1.96 * se, conf.high = est + 1.96 * se,
+             row.names = NULL)
+}
+
+plot_combined_coefficients <- function(fgr_combined, mers_term = "MeRS",
+                                       cohort = NULL,
+                                       plot_dir = NULL, fname = NULL) {
+  coef_df <- extract_fgr_coefs(fgr_combined)
+  coef_df$HR      <- exp(coef_df$estimate)
+  coef_df$HR.low  <- exp(coef_df$conf.low)
+  coef_df$HR.high <- exp(coef_df$conf.high)
+  coef_df$is_mers <- coef_df$term == mers_term
+  
+  coef_df <- coef_df[order(abs(coef_df$estimate)), ]
+  coef_df$term <- factor(coef_df$term, levels = coef_df$term)
+  
+  p <- ggplot(coef_df, aes(x = HR, y = term, color = is_mers)) +
+    geom_vline(xintercept = 1, linetype = "dashed", color = "grey50") +
+    geom_pointrange(aes(xmin = HR.low, xmax = HR.high), linewidth = 0.8, size = 0.7) +
+    scale_x_log10() +
+    scale_color_manual(values = c(`TRUE` = "#E1A93E", `FALSE` = "black"), guide = "none") +
+    labs(title = sprintf("%sCombined model: subdistribution hazard ratios",
+                         if (!is.null(cohort)) paste0(cohort, ": ") else ""),
+         x = "Subdistribution HR (log scale, 95% CI)", y = NULL) +
+    theme_minimal(base_size = 13) +
+    theme(panel.grid.minor = element_blank())
+  
+  if (!is.null(plot_dir)) {
+    dir.create(plot_dir, recursive = TRUE, showWarnings = FALSE)
+    if (is.null(fname)) fname <- "combined_model_coefficients"
+    ggsave(file.path(plot_dir, paste0(fname, ".pdf")), p,
+           width = 6, height = 0.5 * nrow(coef_df) + 1.5)
+  }
+  
+  print(p)
+  invisible(coef_df)
+}
+
+plot_combined_coefficients(models$FGR_COMBINED, cohort = COHORT_NAME,
+                           plot_dir = current_output_dir)
+
+
 cat("\nCompleted full test-set analysis.\n")
