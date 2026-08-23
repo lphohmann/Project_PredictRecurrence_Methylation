@@ -2,23 +2,23 @@
 ################################################################################
 # Fine-Gray Model Test Set — Full Analysis
 # Author: Lennart Hohmann
-# Structure follows manuscript Results order:
-#   1. Performance table
-#   2. Nested CV vs. test-set comparison (same metrics as table 1)
-#   3. AUC(t) over time
-#   4. Calibration curves at 5y and 8y
-#   5. CIF by risk group (grid: horizons x models)
-#   6. Sample risk classification overview ("waterfall") at 5y and 8y
-#   7. Risk-group agreement vs. Clinical + KM by combined (Clin x MRS) groups
-#   8. Risk-group agreement vs. ROR + KM by combined (MRS x ROR) groups
-#      + forest plots of adjusted HR (mvCox: MeRS+Clin / MeRS+ROR / MeRS+ROR+Clin)
 #
-# fgr_data (saved by 4_FinalModel_Testset_Predictions.R) is the primary object
-# for steps 1-7: it already carries outcomes (RFi_years/RFi_event), scaled
-# clinical predictors, one-hot encoded categoricals, MeRS, and every model's
-# risk scores/groups. Step 8 is the only place ROR_score/ROR_groups are
-# needed, so clinical_full is reloaded fresh from source right there rather
-# than persisted alongside fgr_data.
+# Table of contents
+#   1.  Test-set performance table
+#   2.  Nested CV vs. test-set comparison
+#   3.  AUC(t) over time
+#   4.  Calibration curves (5y / 8y)
+#   5.  CIF by risk group (grid: horizons x models)
+#   6.  Sample risk classification overview ("waterfall")
+#   7.  Gray's test p-values for risk-group separation
+#   8.  Added value vs. Clinical (agreement, CIF, KM by combined groups)
+#   9.  Added value vs. ROR (agreement, CIF, KM, multivariable Cox forest plots)
+#   10. Correlation of predicted risks across models
+#   11. Coefficient plot — combined model (MeRS dominance)
+#   12. KM plots by treatment group (vs. Clinical, vs. ROR)
+#   13. MeRS x Treatment interaction test
+#   14. Forest plot — MeRS + Treatment + Clinical
+#   15. MeRS vs. clinical variables — correlation / association
 ################################################################################
 rm(list = ls())
 setwd("~/PhD_Workspace/Project_PredictRecurrence_Methylation/")
@@ -36,6 +36,7 @@ install_and_load("survival")
 install_and_load("survminer")
 install_and_load("dplyr")
 install_and_load("openxlsx")
+install_and_load("patchwork")   # used by sections 10 and 15 (was loaded ad hoc mid-script)
 
 ################################################################################
 # COMMAND LINE ARGUMENTS
@@ -67,6 +68,12 @@ EVAL_TIMES <- if (COHORT_NAME == "TNBC") 1:5 else 1:8
 # Risk-group horizons used throughout (CIF/KM/agreement/calibration/classification)
 RISK_GROUP_HORIZONS <- if (COHORT_NAME == "TNBC") 5 else c(5, max(EVAL_TIMES))
 
+# NOTE: HORIZON_5 / HORIZON_8 are derived once here (previously they were defined
+# partway through the script, which meant an earlier block referenced them before
+# they existed). Every section below now uses these two consistently.
+HORIZON_5 <- RISK_GROUP_HORIZONS[1]                                               # always 5
+HORIZON_8 <- if (length(RISK_GROUP_HORIZONS) > 1) RISK_GROUP_HORIZONS[2] else NA  # NA for TNBC (5y only)
+
 CLIN_CONT <- c("Age", "Size.mm")
 
 # Metrics shown in the main-text performance table -- kept identical across
@@ -95,6 +102,14 @@ models <- list(
 # key -> label lookup used by functions that read group_<key>_<t>y columns
 # (CIF grid, sample classification) rather than calling the model objects directly
 model_labels3 <- c(clin = "Clinical", mrs = "MRS", combined = "Combined")
+
+# Human-readable labels for functions (e.g. calibration, correlation) that call
+# Score()/plotting directly on the fitted model objects rather than on group_* columns
+models_labeled <- list(
+  Clinical = models$FGR_CLIN,
+  MRS      = models$FGR_MRS,
+  Combined = models$FGR_COMBINED
+)
 
 ################################################################################
 # 1. TEST-SET PERFORMANCE TABLE
@@ -137,14 +152,6 @@ plot_time_dependent_auc(perf$per_model, cohort = COHORT_NAME, x_max = max(EVAL_T
 ################################################################################
 cat("\n========== 4. CALIBRATION CURVES ==========\n")
 
-# plot_calibration_stratos() calls Score() directly on the model objects, so it
-# needs the fitted models themselves -- relabeled here just for a readable legend.
-models_labeled <- list(
-  Clinical = models$FGR_CLIN,
-  MRS      = models$FGR_MRS,
-  Combined = models$FGR_COMBINED
-)
-
 for (t in RISK_GROUP_HORIZONS) {
   plot_calibration_stratos(
     fgr_data, models = models_labeled, horizon = t,
@@ -175,17 +182,38 @@ for (t in RISK_GROUP_HORIZONS) {
 }
 
 ################################################################################
-# 7. ADDED VALUE vs CLINICAL: RISK-GROUP AGREEMENT + KM BY COMBINED GROUPS
+# 7. GRAY'S TEST P-VALUES FOR RISK-GROUP SEPARATION
 ################################################################################
-cat("\n========== 7. AGREEMENT + KM vs CLINICAL ==========\n")
+cat("\n========== 7. GRAY'S TEST P-VALUES BY RISK GROUP ==========\n")
 
-HORIZON_5 <- RISK_GROUP_HORIZONS[1]                                          # always 5
-HORIZON_8 <- if (length(RISK_GROUP_HORIZONS) > 1) RISK_GROUP_HORIZONS[2] else NA  # NA for TNBC (5y only)
+# Gray's test p-values for each model's own risk-group separation, at every horizon --
+# these are the CIF-by-risk-group p-values shown in the Figure 3A-style titles,
+# reported here per model so they can go straight into the results text
+gray_pvals_by_horizon <- lapply(RISK_GROUP_HORIZONS, function(t) {
+  get_gray_pvalues_all(
+    fgr_data,
+    group_cols = c(
+      Clinical = paste0("group_clin_", t, "y"),
+      MeRS     = paste0("group_mrs_", t, "y"),
+      Combined = paste0("group_combined_", t, "y")
+    ),
+    time_col  = "RFi_years",
+    event_col = "RFi_event"
+  )
+})
+names(gray_pvals_by_horizon) <- paste0(RISK_GROUP_HORIZONS, "y")
+print(gray_pvals_by_horizon)
 
+################################################################################
+# 8. ADDED VALUE vs CLINICAL: AGREEMENT, CIF, AND KM BY COMBINED GROUPS
+################################################################################
+cat("\n========== 8. ADDED VALUE vs CLINICAL ==========\n")
+
+### 8a. Confusion matrices: MRS vs Clinical
 pdf(file.path(current_output_dir, "confusion_matrices_vs_clinical.pdf"), width = 10, height = 5)
 par(mfrow = c(1, length(RISK_GROUP_HORIZONS)))
 
-### Year 5
+## Year 5
 plot_risk_agreement(
   group_a = fgr_data[[paste0("group_mrs_", HORIZON_5, "y")]],
   group_b = fgr_data[[paste0("group_clin_", HORIZON_5, "y")]],
@@ -193,7 +221,7 @@ plot_risk_agreement(
   title_suffix = paste0("MRS vs Clinical | Year ", HORIZON_5)
 )
 
-### Year 8
+## Year 8
 if (!is.na(HORIZON_8)) {
   plot_risk_agreement(
     group_a = fgr_data[[paste0("group_mrs_", HORIZON_8, "y")]],
@@ -204,9 +232,34 @@ if (!is.na(HORIZON_8)) {
 }
 dev.off()
 
+### 8b. CIF by combined Clinical x MRS groups
+pdf(file.path(current_output_dir, "cif_vs_clinical_riskgroups_rfi.pdf"), width = 8, height = 7, onefile = TRUE)
+
+## Year 5
+plot_cif_combined_groups(
+  fgr_data,
+  group_col_a = paste0("group_clin_", HORIZON_5, "y"), group_col_b = paste0("group_mrs_", HORIZON_5, "y"),
+  label_a = "Clinical", label_b = "MRS",
+  time_col = "RFi_years", event_col = "RFi_event",
+  outcome_label = "Recurrence-free interval", title_prefix = paste0(COHORT_NAME, " | Year ", HORIZON_5)
+)
+
+## Year 8
+if (!is.na(HORIZON_8)) {
+  plot_cif_combined_groups(
+    fgr_data,
+    group_col_a = paste0("group_clin_", HORIZON_8, "y"), group_col_b = paste0("group_mrs_", HORIZON_8, "y"),
+    label_a = "Clinical", label_b = "MRS",
+    time_col = "RFi_years", event_col = "RFi_event",
+    outcome_label = "Recurrence-free interval", title_prefix = paste0(COHORT_NAME, " | Year ", HORIZON_8)
+  )
+}
+dev.off()
+
+### 8c. KM by combined Clinical x MRS groups
 pdf(file.path(current_output_dir, "km_vs_clinical_riskgroups_rfi.pdf"), width = 8, height = 7, onefile = TRUE)
 
-### Year 5
+## Year 5
 p5 <- plot_km_combined_groups(
   fgr_data,
   group_col_a = paste0("group_clin_", HORIZON_5, "y"), group_col_b = paste0("group_mrs_", HORIZON_5, "y"),
@@ -216,7 +269,7 @@ p5 <- plot_km_combined_groups(
 )
 print(p5)
 
-### Year 8
+## Year 8
 if (!is.na(HORIZON_8)) {
   p8 <- plot_km_combined_groups(
     fgr_data,
@@ -230,9 +283,9 @@ if (!is.na(HORIZON_8)) {
 dev.off()
 
 ################################################################################
-# 8. ADDED VALUE vs ROR: AGREEMENT + KM BY COMBINED GROUPS + FOREST PLOTS (mvCox)
+# 9. ADDED VALUE vs ROR: AGREEMENT + CIF + KM + FOREST PLOTS (mvCox)
 ################################################################################
-cat("\n========== 8. AGREEMENT + KM vs ROR + FOREST PLOTS ==========\n")
+cat("\n========== 9. AGREEMENT + CIF + KM + FOREST PLOTS vs ROR ==========\n")
 
 # ROR_score/ROR_groups aren't part of fgr_data -- reload the raw clinical file
 # here (same source script 4 loads from) and pull just those two columns,
@@ -255,11 +308,11 @@ if ("ROR_score" %in% colnames(clinical_full) && all(rownames(fgr_data) %in% rown
   fgr_data_ror$ROR_score  <- ror_data$ROR_score
   fgr_data_ror$ROR_groups <- ror_data$ROR_groups
   
-  # -- 8a. Confusion matrices: MRS vs ROR, Clinical vs ROR --
+  ### 9a. Confusion matrices: MRS vs ROR, Clinical vs ROR
   pdf(file.path(current_output_dir, "confusion_matrices_vs_ror.pdf"), width = 10, height = 5)
   par(mfrow = c(1, 2))
   
-  ### Year 5
+  ## Year 5
   plot_risk_agreement(
     group_a = fgr_data_ror[[paste0("group_mrs_", HORIZON_5, "y")]], group_b = fgr_data_ror$ROR_groups,
     label_a = "MRS", label_b = "ROR", title_suffix = paste0("MRS vs ROR | Year ", HORIZON_5)
@@ -269,7 +322,7 @@ if ("ROR_score" %in% colnames(clinical_full) && all(rownames(fgr_data) %in% rown
     label_a = "Clinical", label_b = "ROR", title_suffix = paste0("Clinical vs ROR | Year ", HORIZON_5)
   )
   
-  ### Year 8
+  ## Year 8
   if (!is.na(HORIZON_8)) {
     plot_risk_agreement(
       group_a = fgr_data_ror[[paste0("group_mrs_", HORIZON_8, "y")]], group_b = fgr_data_ror$ROR_groups,
@@ -282,12 +335,41 @@ if ("ROR_score" %in% colnames(clinical_full) && all(rownames(fgr_data) %in% rown
   }
   dev.off()
   
-  # -- 8b. KM by combined MRS x ROR groups --
-  # ROR is a single static grouping (not horizon-specific like MRS/clinical),
-  # so it's reused as-is for both years below.
+  ### 9b. CIF by combined ROR x MRS groups
+  # NOTE: this block previously sat earlier in the script, before fgr_data_ror
+  # existed, which would have thrown an "object not found" error. It now runs
+  # here, after fgr_data_ror is built. ROR is a single static grouping (not
+  # horizon-specific like MRS/clinical), so it's reused as-is for both years.
+  # Order kept consistent with section 8 (comparator first, MRS second):
+  # group_col_a = ROR, group_col_b = MRS -- so "High.Low" always reads as
+  # <comparator>-High / MRS-Low, same convention as the Clinical x MRS figure.
+  pdf(file.path(current_output_dir, "cif_vs_ror_riskgroups_rfi.pdf"), width = 8, height = 7, onefile = TRUE)
+  
+  ## Year 5
+  plot_cif_combined_groups(
+    fgr_data_ror,
+    group_col_a = "ROR_groups", group_col_b = paste0("group_mrs_", HORIZON_5, "y"),
+    label_a = "ROR", label_b = "MRS",
+    time_col = "RFi_years", event_col = "RFi_event",
+    outcome_label = "Recurrence-free interval", title_prefix = paste0(COHORT_NAME, " | Year ", HORIZON_5)
+  )
+  
+  ## Year 8
+  if (!is.na(HORIZON_8)) {
+    plot_cif_combined_groups(
+      fgr_data_ror,
+      group_col_a = "ROR_groups", group_col_b = paste0("group_mrs_", HORIZON_8, "y"),
+      label_a = "ROR", label_b = "MRS",
+      time_col = "RFi_years", event_col = "RFi_event",
+      outcome_label = "Recurrence-free interval", title_prefix = paste0(COHORT_NAME, " | Year ", HORIZON_8)
+    )
+  }
+  dev.off()
+  
+  ### 9c. KM by combined MRS x ROR groups
   pdf(file.path(current_output_dir, "km_vs_ror_riskgroups_rfi.pdf"), width = 8, height = 7, onefile = TRUE)
   
-  ### Year 5
+  ## Year 5
   p5_ror <- plot_km_combined_groups(
     fgr_data_ror,
     group_col_a = paste0("group_mrs_", HORIZON_5, "y"), group_col_b = "ROR_groups",
@@ -297,7 +379,7 @@ if ("ROR_score" %in% colnames(clinical_full) && all(rownames(fgr_data) %in% rown
   )
   print(p5_ror)
   
-  ### Year 8
+  ## Year 8
   if (!is.na(HORIZON_8)) {
     p8_ror <- plot_km_combined_groups(
       fgr_data_ror,
@@ -310,7 +392,7 @@ if ("ROR_score" %in% colnames(clinical_full) && all(rownames(fgr_data) %in% rown
   }
   dev.off()
   
-  # -- 8c. Forest plots: ggforest-style, one plot per specification --
+  ### 9d. Forest plots: ggforest-style, one plot per specification
   # Uses RAW (unscaled) clinical variables from clinical_full -- standard
   # practice for a plain descriptive mvCox -- rather than fgr_data's
   # scaled/one-hot columns built for the Fine-Gray models.
@@ -355,47 +437,17 @@ if ("ROR_score" %in% colnames(clinical_full) && all(rownames(fgr_data) %in% rown
                        plot_dir = current_output_dir, fname = "forest_mers_ror.pdf")
   
 } else {
-  cat("  'ROR_score'/'ROR_groups' not found or sample IDs don't match -- skipping ROR agreement/KM/forest plots.\n")
+  cat("  'ROR_score'/'ROR_groups' not found or sample IDs don't match -- skipping ROR agreement/CIF/KM/forest plots.\n")
 }
 
-
-
-###
-
 ################################################################################
-# CORRELATION OF PREDICTED RISKS ACROSS MODELS (TEST SET)
+# 10. CORRELATION OF PREDICTED RISKS ACROSS MODELS (TEST SET)
 ################################################################################
-library(ggplot2)
-library(patchwork)
-
-plot_risk_correlation <- function(data, models, horizon, cause = 1,
-                                  method = "pearson", cohort = NULL) {
-  risk_mat <- sapply(models, function(m) {
-    predictRisk(m, newdata = data, times = horizon, cause = cause)
-  })
-  colnames(risk_mat) <- names(models)
-  
-  cor_mat <- cor(risk_mat, method = method, use = "pairwise.complete.obs")
-  cor_df <- as.data.frame(as.table(cor_mat))
-  names(cor_df) <- c("Model1", "Model2", "Correlation")
-  
-  p <- ggplot(cor_df, aes(x = Model1, y = Model2, fill = Correlation)) +
-    geom_tile(color = "white", linewidth = 0.8) +
-    geom_text(aes(label = sprintf("%.2f", Correlation)), size = 5) +
-    scale_fill_gradient2(low = "#2166AC", mid = "white", high = "#B2182B",
-                         midpoint = 0.5, limits = c(0, 1)) +
-    coord_fixed() +
-    labs(title = sprintf("%d-year", horizon),
-         x = NULL, y = NULL, fill = paste0(tools::toTitleCase(method), "\nr")) +
-    theme_minimal(base_size = 13) +
-    theme(panel.grid = element_blank(), axis.text = element_text(color = "black"))
-  
-  list(plot = p, cor_mat = cor_mat)
-}
+cat("\n========== 10. CORRELATION OF PREDICTED RISKS ACROSS MODELS ==========\n")
 
 # build one panel per horizon, combine into a single 1x2 figure, save once
 cor_results <- lapply(RISK_GROUP_HORIZONS, function(t) {
-  plot_risk_correlation(fgr_data, models_labeled, horizon = t, method= "spearman",
+  plot_risk_correlation(fgr_data, models_labeled, horizon = t, method = "spearman",
                         cohort = COHORT_NAME)
 })
 
@@ -409,7 +461,6 @@ combined_cor_plot <- wrap_plots(cor_panels, nrow = 1) +
   ) +
   plot_layout(guides = "collect")
 
-#dir.create(current_output_dir, recursive = TRUE, showWarnings = FALSE)
 ggsave(file.path(current_output_dir, "risk_correlation_5y_8y.pdf"),
        combined_cor_plot, width = 9, height = 4.5)
 print(combined_cor_plot)
@@ -419,8 +470,12 @@ cor_matrices <- setNames(lapply(cor_results, `[[`, "cor_mat"),
                          as.character(RISK_GROUP_HORIZONS))
 
 ################################################################################
-# COEFFICIENT PLOT -- COMBINED MODEL (to show MeRS dominance)
+# 11. COEFFICIENT PLOT -- COMBINED MODEL (to show MeRS dominance)
 ################################################################################
+cat("\n========== 11. COEFFICIENT PLOT — COMBINED MODEL ==========\n")
+
+# NOTE: kept as a reference helper for extracting Fine-Gray coefficients/CIs;
+# not currently called since plot_combined_coefficients() does this internally.
 extract_fgr_coefs <- function(fgr_model) {
   crr_fit <- fgr_model$crrFit
   est <- crr_fit$coef
@@ -430,42 +485,246 @@ extract_fgr_coefs <- function(fgr_model) {
              row.names = NULL)
 }
 
-plot_combined_coefficients <- function(fgr_combined, mers_term = "MeRS",
-                                       cohort = NULL,
-                                       plot_dir = NULL, fname = NULL) {
-  coef_df <- extract_fgr_coefs(fgr_combined)
-  coef_df$HR      <- exp(coef_df$estimate)
-  coef_df$HR.low  <- exp(coef_df$conf.low)
-  coef_df$HR.high <- exp(coef_df$conf.high)
-  coef_df$is_mers <- coef_df$term == mers_term
-  
-  coef_df <- coef_df[order(abs(coef_df$estimate)), ]
-  coef_df$term <- factor(coef_df$term, levels = coef_df$term)
-  
-  p <- ggplot(coef_df, aes(x = HR, y = term, color = is_mers)) +
-    geom_vline(xintercept = 1, linetype = "dashed", color = "grey50") +
-    geom_pointrange(aes(xmin = HR.low, xmax = HR.high), linewidth = 0.8, size = 0.7) +
-    scale_x_log10() +
-    scale_color_manual(values = c(`TRUE` = "#E1A93E", `FALSE` = "black"), guide = "none") +
-    labs(title = sprintf("%sCombined model: subdistribution hazard ratios",
-                         if (!is.null(cohort)) paste0(cohort, ": ") else ""),
-         x = "Subdistribution HR (log scale, 95% CI)", y = NULL) +
-    theme_minimal(base_size = 13) +
-    theme(panel.grid.minor = element_blank())
-  
-  if (!is.null(plot_dir)) {
-    dir.create(plot_dir, recursive = TRUE, showWarnings = FALSE)
-    if (is.null(fname)) fname <- "combined_model_coefficients"
-    ggsave(file.path(plot_dir, paste0(fname, ".pdf")), p,
-           width = 6, height = 0.5 * nrow(coef_df) + 1.5)
-  }
-  
-  print(p)
-  invisible(coef_df)
-}
-
 plot_combined_coefficients(models$FGR_COMBINED, cohort = COHORT_NAME,
                            plot_dir = current_output_dir)
 
+################################################################################
+# 12. KM PLOTS BY TREATMENT GROUP (Clinical x MRS, and MRS x ROR)
+################################################################################
+cat("\n========== 12. KM BY TREATMENT GROUP ==========\n")
+
+### Derive treatment groups
+treatgroup <- loadRData("./Data/Clinical/Summarized_SCAN_B_rel4_NPJbreastCancer_with_ExternalReview_Bosch_data.RData")
+treatgroup <- treatgroup[which(treatgroup$Sample %in% clinical_full$Sample), c("Sample", "EvalGroup")]
+treatgroup$Treatment <- NA_character_
+treatgroup$Treatment[grepl("Endo$", treatgroup$EvalGroup)] <- "Endo"           # catches Endo AND ChemoEndo first
+treatgroup$Treatment[grepl("ChemoEndo$", treatgroup$EvalGroup)] <- "ChemoEndo" # overwrites the ChemoEndo subset
+clinical_full <- merge(clinical_full, treatgroup[, c("Sample", "Treatment")], by = "Sample", all.x = TRUE)
+
+# attach Treatment via match() on Sample (rownames), not merge(), to preserve
+# fgr_data's existing row order/alignment with the risk-group columns
+fgr_data$Treatment <- treatgroup$Treatment[match(rownames(fgr_data), treatgroup$Sample)]
+if (exists("fgr_data_ror")) {
+  fgr_data_ror$Treatment <- treatgroup$Treatment[match(rownames(fgr_data_ror), treatgroup$Sample)]
+}
+
+treat_groups <- na.omit(unique(treatgroup$Treatment))  # "Endo", "ChemoEndo"
+
+### 12a. vs Clinical, by treatment group
+pdf(file.path(current_output_dir, "km_vs_clinical_riskgroups_rfi_bytreatment.pdf"),
+    width = 8, height = 7, onefile = TRUE)
+
+for (tg in treat_groups) {
+  data_sub <- fgr_data[!is.na(fgr_data$Treatment) & fgr_data$Treatment == tg, ]
+  cat(sprintf("  Treatment = %s (n = %d)\n", tg, nrow(data_sub)))
+  
+  for (t in RISK_GROUP_HORIZONS) {
+    p <- plot_km_combined_groups(
+      data_sub,
+      group_col_a = paste0("group_clin_", t, "y"), group_col_b = paste0("group_mrs_", t, "y"),
+      label_a = "Clinical", label_b = "MRS",
+      outcome_time_col = "RFi_years", outcome_event_col = "RFi_event",
+      outcome_label = "Recurrence-free interval",
+      title_prefix = paste0(COHORT_NAME, " | ", tg, " | Year ", t)
+    )
+    print(p)
+  }
+}
+dev.off()
+
+### 12b. vs ROR, by treatment group
+if (exists("fgr_data_ror")) {
+  pdf(file.path(current_output_dir, "km_vs_ror_riskgroups_rfi_bytreatment.pdf"),
+      width = 8, height = 7, onefile = TRUE)
+  
+  for (tg in treat_groups) {
+    data_sub <- fgr_data_ror[!is.na(fgr_data_ror$Treatment) & fgr_data_ror$Treatment == tg, ]
+    
+    for (t in RISK_GROUP_HORIZONS) {
+      p <- plot_km_combined_groups(
+        data_sub,
+        group_col_a = paste0("group_mrs_", t, "y"), group_col_b = "ROR_groups",
+        label_a = "MRS", label_b = "ROR",
+        outcome_time_col = "RFi_years", outcome_event_col = "RFi_event",
+        outcome_label = "Recurrence-free interval",
+        title_prefix = paste0(COHORT_NAME, " | ", tg, " | Year ", t)
+      )
+      print(p)
+    }
+  }
+  dev.off()
+}
+
+################################################################################
+# 13. MeRS x TREATMENT INTERACTION TEST
+################################################################################
+cat("\n========== 13. MeRS x TREATMENT INTERACTION TEST ==========\n")
+cat("Formal test of whether MeRS's prognostic effect differs by treatment.\n")
+
+interaction_data <- fgr_data[!is.na(fgr_data$Treatment) &
+                               !is.na(fgr_data$MeRS) &
+                               !is.na(fgr_data$RFi_years) &
+                               !is.na(fgr_data$RFi_event), ]
+interaction_data$Treatment <- droplevels(factor(interaction_data$Treatment, levels = c("Endo", "ChemoEndo")))
+rownames(interaction_data) <- NULL
+
+cat(sprintf("  n = %d (Endo = %d, ChemoEndo = %d), events = %d\n",
+            nrow(interaction_data),
+            sum(interaction_data$Treatment == "Endo"),
+            sum(interaction_data$Treatment == "ChemoEndo"),
+            sum(interaction_data$RFi_event == 1)))
+
+# build the design matrix by hand (drop intercept -- crr() doesn't take one)
+# and call cmprsk::crr() directly, bypassing FGR()'s buggy interaction handling
+cov_matrix <- model.matrix(~ MeRS * Treatment, data = interaction_data)[, -1, drop = FALSE]
+
+crr_interaction <- crr(
+  ftime   = interaction_data$RFi_years,
+  fstatus = interaction_data$RFi_event,
+  cov1    = cov_matrix,
+  failcode = 1,   # recurrence -- confirm this matches your RFi_event coding used elsewhere
+  cencode  = 0    # censored
+)
+
+interaction_coefs <- data.frame(
+  term     = names(crr_interaction$coef),
+  estimate = crr_interaction$coef,
+  se       = sqrt(diag(crr_interaction$var)),
+  row.names = NULL
+)
+interaction_coefs$HR       <- exp(interaction_coefs$estimate)
+interaction_coefs$HR.low   <- exp(interaction_coefs$estimate - 1.96 * interaction_coefs$se)
+interaction_coefs$HR.high  <- exp(interaction_coefs$estimate + 1.96 * interaction_coefs$se)
+interaction_coefs$p_value  <- 2 * pnorm(-abs(interaction_coefs$estimate / interaction_coefs$se))
+
+print(interaction_coefs, row.names = FALSE)
+#write.csv(interaction_coefs, file.path(current_output_dir, "mers_treatment_interaction.csv"), row.names = FALSE)
+
+################################################################################
+# 14. FOREST PLOT: MeRS + TREATMENT + CLINICAL VARIABLES
+################################################################################
+cat("\n========== 14. FOREST PLOT WITH TREATMENT ==========\n")
+
+cox_data_treat <- cox_data
+cox_data_treat$Treatment <- treatgroup$Treatment[match(rownames(cox_data_treat), treatgroup$Sample)]
+cox_data_treat$Treatment <- factor(cox_data_treat$Treatment, levels = c("Endo", "ChemoEndo"))  # Endo = reference
+cox_data_treat <- cox_data_treat[!is.na(cox_data_treat$Treatment), ]
+
+cat(sprintf("  n = %d (Endo = %d, ChemoEndo = %d)\n",
+            nrow(cox_data_treat),
+            sum(cox_data_treat$Treatment == "Endo"),
+            sum(cox_data_treat$Treatment == "ChemoEndo")))
+
+clinical_vars_treat <- c(clinical_vars, "Treatment")  # same vars as section 9d, plus Treatment
+
+mvcox_models_treat <- compute_mvcox_models(
+  data          = cox_data_treat,
+  mrs_col       = "MeRS",
+  ror_col       = "ROR_score",
+  clinical_vars = clinical_vars_treat,
+  time_col      = "RFi_years",
+  event_col     = "RFi_event"
+)
+
+plot_forest_ggforest(mvcox_models_treat[["MeRS + Clinical"]], data = cox_data_treat,
+                     cohort = COHORT_NAME, title = "MeRS + Clinical + Treatment",
+                     plot_dir = current_output_dir, fname = "forest_mers_clinical_treatment.pdf")
+
+################################################################################
+# 15. MeRS vs CLINICAL VARIABLES — CORRELATION / ASSOCIATION
+################################################################################
+cat("\n========== 15. MeRS vs CLINICAL VARIABLES ==========\n")
+
+# cox_data already has MeRS + raw clinical_vars merged in from section 9d;
+# ROR_score is added here too so it gets the same continuous-variable scatter
+# treatment as Age/Size.mm (it's already a column in cox_data via fgr_data_ror)
+assoc_vars <- c(clinical_vars, "ROR_score")
+
+assoc_results <- lapply(assoc_vars, function(v) {
+  x <- cox_data[[v]]
+  y <- cox_data$MeRS
+  ok <- !is.na(x) & !is.na(y)
+  x <- x[ok]; y <- y[ok]
+  
+  if (is.numeric(x)) {
+    ct <- cor.test(x, y, method = "spearman", exact = FALSE)
+    data.frame(variable = v, type = "continuous",
+               stat = unname(ct$estimate), p_value = ct$p.value)
+    
+  } else if (v == "NHG") {  # ordinal -> Spearman on numeric grade
+    xn <- as.numeric(as.character(x))
+    ct <- cor.test(xn, y, method = "spearman", exact = FALSE)
+    data.frame(variable = v, type = "ordinal",
+               stat = unname(ct$estimate), p_value = ct$p.value)
+    
+  } else {  # nominal categorical -> Kruskal-Wallis + epsilon-squared effect size
+    kt <- kruskal.test(y ~ x)
+    n <- length(y)
+    eps2 <- unname((kt$statistic - length(levels(factor(x))) + 1) / (n - length(levels(factor(x)))))
+    data.frame(variable = v, type = "nominal",
+               stat = eps2, p_value = kt$p.value)
+  }
+})
+assoc_table <- do.call(rbind, assoc_results)
+assoc_table$stat_label <- ifelse(assoc_table$type == "nominal", "epsilon-sq", "rho")
+print(assoc_table, row.names = FALSE)
+#write.csv(assoc_table, file.path(current_output_dir, "mers_clinical_association.csv"), row.names = FALSE)
+
+# -- plots: scatter for continuous/ordinal, boxplot for nominal --
+make_assoc_plot <- function(v) {
+  x <- cox_data[[v]]
+  row <- assoc_table[assoc_table$variable == v, ]
+  lbl <- sprintf("%s = %.2f, p = %.3g", row$stat_label, row$stat, row$p_value)
+  
+  if (is.numeric(x)) {
+    ggplot(cox_data, aes(x = .data[[v]], y = MeRS)) +
+      geom_point(alpha = 0.4, size = 1.2) +
+      geom_smooth(method = "loess", se = TRUE, color = "#B2182B", linewidth = 0.8) +
+      labs(title = v, subtitle = lbl, x = v, y = "MeRS") +
+      theme_minimal(base_size = 11)
+  } else {
+    ggplot(cox_data, aes(x = factor(.data[[v]]), y = MeRS)) +
+      geom_boxplot(outlier.alpha = 0.4, fill = "grey85") +
+      labs(title = v, subtitle = lbl, x = v, y = "MeRS") +
+      theme_minimal(base_size = 11)
+  }
+}
+
+assoc_plots <- lapply(assoc_vars, make_assoc_plot)
+combined_assoc_plot <- wrap_plots(assoc_plots, ncol = 3) +
+  plot_annotation(
+    title = sprintf("%sMeRS vs clinical variables", if (!is.null(COHORT_NAME)) paste0(COHORT_NAME, ": ") else ""),
+    theme = theme(plot.title = element_text(size = 14, face = "bold"))
+  )
+
+ggsave(file.path(current_output_dir, "mers_vs_clinical_association.pdf"),
+       combined_assoc_plot, width = 4 * length(assoc_vars) / ceiling(length(assoc_vars)/3) + 2,
+       height = 3.2 * ceiling(length(assoc_vars) / 3))
+print(combined_assoc_plot)
+
+################################################################################
+# 16. MeRS, ROR, AND CLINICAL VARIABLES — CORRELATION MATRIX
+################################################################################
+cat("\n========== 16. CORRELATION MATRIX: MeRS, ROR, AND CLINICAL VARIABLES ==========\n")
+
+# Simple visual companion to section 15's per-variable tests above -- one
+# heatmap showing how MeRS, ROR_score, and all clinical variables correlate
+# with each other pairwise, the same style as the model-risk correlation
+# matrix in section 10. NHG is ordinal (grade), so it's coerced to numeric;
+# any nominal variable with >2 levels (e.g. a 3-level factor) can't be
+# reduced to a single correlation coefficient and is dropped automatically --
+# see the console note plot_mixed_correlation_matrix() prints if that happens.
+corr_vars <- c("MeRS", "ROR_score", clinical_vars)
+
+mers_corr <- plot_mixed_correlation_matrix(
+  cox_data, vars = corr_vars, ordinal_vars = "NHG",
+  method = "spearman", cohort = COHORT_NAME,
+  title = paste0(COHORT_NAME, ": MeRS / ROR / clinical variable correlations")
+)
+print(mers_corr$cor_mat)
+
+ggsave(file.path(current_output_dir, "mers_ror_clinical_correlation_matrix.pdf"),
+       mers_corr$plot, width = 7, height = 6)
+print(mers_corr$plot)
 
 cat("\nCompleted full test-set analysis.\n")
