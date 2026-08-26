@@ -283,18 +283,28 @@ if (!is.na(HORIZON_8)) {
 dev.off()
 
 ################################################################################
-# 9. ADDED VALUE vs ROR: AGREEMENT + CIF + KM + FOREST PLOTS (mvCox)
+# 9. ADDED VALUE vs ROR: AGREEMENT, CIF, AND FOREST PLOTS (mvCox + Fine-Gray)
 ################################################################################
-cat("\n========== 9. AGREEMENT + CIF + KM + FOREST PLOTS vs ROR ==========\n")
+cat("\n========== 9. ADDED VALUE vs ROR ==========\n")
 
-# ROR_score/ROR_groups aren't part of fgr_data -- reload the raw clinical file
-# here (same source script 4 loads from) and pull just those two columns,
-# aligned to fgr_data's samples. No need to redo admin censoring, LN recoding,
-# or competing-risk definition: none of those touch ROR_score/ROR_groups.
+# ---------------------------------------------------------------------------
+# Toggle: standardize continuous predictors (MeRS, ROR_score, CLIN_CONT) to
+# z-scores before ANY multivariable model (Cox or Fine-Gray) is fit, so every
+# forest-plot row reads as "HR/sHR per 1 SD" -- comparable across predictors
+# AND across the two model types. Set to FALSE to keep native units.
+# ---------------------------------------------------------------------------
+SCALE_CONTINUOUS_FOR_FOREST <- TRUE
+
+## ============================================================================
+## 9.0  Attach ROR_score / ROR_groups to the test-set predictions (fgr_data)
+## ============================================================================
 test_ids      <- read_csv(COHORT_TEST_IDS[[COHORT_NAME]], col_names = FALSE, show_col_types = FALSE)[[1]]
 clinical_full <- load_clinical_data(test_ids, INFILE_CLINICAL)
 
-if ("ROR_score" %in% colnames(clinical_full) && all(rownames(fgr_data) %in% rownames(clinical_full))) {
+if (!("ROR_score" %in% colnames(clinical_full)) || !all(rownames(fgr_data) %in% rownames(clinical_full))) {
+  cat("  'ROR_score'/'ROR_groups' not found or sample IDs don't match -- skipping section 9.\n")
+  
+} else {
   
   ror_data <- clinical_full[rownames(fgr_data), c("ROR_score", "ROR_groups"), drop = FALSE]
   keep <- !is.na(ror_data$ROR_groups)
@@ -302,17 +312,18 @@ if ("ROR_score" %in% colnames(clinical_full) && all(rownames(fgr_data) %in% rown
     cat(sprintf("  Note: %d samples with missing ROR_groups excluded from ROR comparisons.\n", sum(!keep)))
   }
   ror_data <- ror_data[keep, , drop = FALSE]
-  ror_data$ROR_groups <- factor(ror_data$ROR_groups, levels = c("High risk", "Low risk"))
+  ror_data$ROR_groups <- factor(ror_data$ROR_groups, levels = c("High risk", "Low risk"))  # kept for 9.1/9.2 naming convention
   
   fgr_data_ror <- fgr_data[rownames(ror_data), , drop = FALSE]
   fgr_data_ror$ROR_score  <- ror_data$ROR_score
   fgr_data_ror$ROR_groups <- ror_data$ROR_groups
   
-  ### 9a. Confusion matrices: MRS vs ROR, Clinical vs ROR
+  ## ==========================================================================
+  ## 9.1  Confusion matrices: MRS vs ROR, Clinical vs ROR
+  ## ==========================================================================
   pdf(file.path(current_output_dir, "confusion_matrices_vs_ror.pdf"), width = 10, height = 5)
   par(mfrow = c(1, 2))
   
-  ## Year 5
   plot_risk_agreement(
     group_a = fgr_data_ror[[paste0("group_mrs_", HORIZON_5, "y")]], group_b = fgr_data_ror$ROR_groups,
     label_a = "MRS", label_b = "ROR", title_suffix = paste0("MRS vs ROR | Year ", HORIZON_5)
@@ -321,8 +332,6 @@ if ("ROR_score" %in% colnames(clinical_full) && all(rownames(fgr_data) %in% rown
     group_a = fgr_data_ror[[paste0("group_clin_", HORIZON_5, "y")]], group_b = fgr_data_ror$ROR_groups,
     label_a = "Clinical", label_b = "ROR", title_suffix = paste0("Clinical vs ROR | Year ", HORIZON_5)
   )
-  
-  ## Year 8
   if (!is.na(HORIZON_8)) {
     plot_risk_agreement(
       group_a = fgr_data_ror[[paste0("group_mrs_", HORIZON_8, "y")]], group_b = fgr_data_ror$ROR_groups,
@@ -335,17 +344,11 @@ if ("ROR_score" %in% colnames(clinical_full) && all(rownames(fgr_data) %in% rown
   }
   dev.off()
   
-  ### 9b. CIF by combined ROR x MRS groups
-  # NOTE: this block previously sat earlier in the script, before fgr_data_ror
-  # existed, which would have thrown an "object not found" error. It now runs
-  # here, after fgr_data_ror is built. ROR is a single static grouping (not
-  # horizon-specific like MRS/clinical), so it's reused as-is for both years.
-  # Order kept consistent with section 8 (comparator first, MRS second):
-  # group_col_a = ROR, group_col_b = MRS -- so "High.Low" always reads as
-  # <comparator>-High / MRS-Low, same convention as the Clinical x MRS figure.
+  ## ==========================================================================
+  ## 9.2  CIF by combined ROR x MRS groups
+  ## ==========================================================================
   pdf(file.path(current_output_dir, "cif_vs_ror_riskgroups_rfi.pdf"), width = 8, height = 7, onefile = TRUE)
   
-  ## Year 5
   plot_cif_combined_groups(
     fgr_data_ror,
     group_col_a = "ROR_groups", group_col_b = paste0("group_mrs_", HORIZON_5, "y"),
@@ -353,8 +356,6 @@ if ("ROR_score" %in% colnames(clinical_full) && all(rownames(fgr_data) %in% rown
     time_col = "RFi_years", event_col = "RFi_event",
     outcome_label = "Recurrence-free interval", title_prefix = paste0(COHORT_NAME, " | Year ", HORIZON_5)
   )
-  
-  ## Year 8
   if (!is.na(HORIZON_8)) {
     plot_cif_combined_groups(
       fgr_data_ror,
@@ -366,80 +367,122 @@ if ("ROR_score" %in% colnames(clinical_full) && all(rownames(fgr_data) %in% rown
   }
   dev.off()
   
-  ### 9c. KM by combined MRS x ROR groups
-  pdf(file.path(current_output_dir, "km_vs_ror_riskgroups_rfi.pdf"), width = 8, height = 7, onefile = TRUE)
-  
-  ## Year 5
-  p5_ror <- plot_km_combined_groups(
-    fgr_data_ror,
-    group_col_a = paste0("group_mrs_", HORIZON_5, "y"), group_col_b = "ROR_groups",
-    label_a = "MRS", label_b = "ROR",
-    outcome_time_col = "RFi_years", outcome_event_col = "RFi_event",
-    outcome_label = "Recurrence-free interval", title_prefix = paste0(COHORT_NAME, " | Year ", HORIZON_5)
-  )
-  print(p5_ror)
-  
-  ## Year 8
-  if (!is.na(HORIZON_8)) {
-    p8_ror <- plot_km_combined_groups(
-      fgr_data_ror,
-      group_col_a = paste0("group_mrs_", HORIZON_8, "y"), group_col_b = "ROR_groups",
-      label_a = "MRS", label_b = "ROR",
-      outcome_time_col = "RFi_years", outcome_event_col = "RFi_event",
-      outcome_label = "Recurrence-free interval", title_prefix = paste0(COHORT_NAME, " | Year ", HORIZON_8)
-    )
-    print(p8_ror)
-  }
-  dev.off()
-  
-  ### 9d. Forest plots: ggforest-style, one plot per specification
-  # Uses RAW (unscaled) clinical variables from clinical_full -- standard
-  # practice for a plain descriptive mvCox -- rather than fgr_data's
-  # scaled/one-hot columns built for the Fine-Gray models.
+  ## ==========================================================================
+  ## 9.3  Shared covariate prep for forest plots -- used by BOTH the Cox (9.4)
+  ##      and Fine-Gray (9.5) models below, so they're fit on exactly the same
+  ##      (optionally standardized) covariates and only differ in outcome.
+  ## ==========================================================================
   CLIN_CATEGORICAL <- if (COHORT_NAME == "All") c("NHG", "LN", "ER", "PR", "HER2") else c("NHG", "LN")
   clinical_full$LN <- gsub("N\\+", "Np", clinical_full$LN)  # match label convention used elsewhere
   clinical_vars <- c(CLIN_CONT, CLIN_CATEGORICAL)
   
-  cox_data <- fgr_data_ror  # keeps MeRS, ROR_score, and admin-censored RFi_years/RFi_event as-is
+  # Raw clinical variables from clinical_full -- not fgr_data's scaled/one-hot
+  # columns built for the deployed Fine-Gray prediction models.
+  cox_data <- fgr_data_ror
   cox_data[, clinical_vars] <- clinical_full[rownames(cox_data), clinical_vars]
+  
+  if (SCALE_CONTINUOUS_FOR_FOREST) {
+    vars_to_scale <- c("MeRS", "ROR_score", CLIN_CONT)
+    scale_params <- setNames(lapply(vars_to_scale, function(v) {
+      c(mean = mean(cox_data[[v]], na.rm = TRUE), sd = sd(cox_data[[v]], na.rm = TRUE))
+    }), vars_to_scale)
+    cox_data[, vars_to_scale] <- lapply(vars_to_scale, function(v) as.numeric(scale(cox_data[[v]])))
+    
+    cat("  Standardized for comparability (z-scored within this cohort):\n")
+    for (v in vars_to_scale) {
+      cat(sprintf("    %-10s mean = %.3f, sd = %.3f\n", v, scale_params[[v]]["mean"], scale_params[[v]]["sd"]))
+    }
+  }
   
   # Explicit factor coercion -- without this, a numeric-coded categorical
   # (e.g. grade stored as 1/2/3) is silently fit as a single continuous term
-  # by coxph instead of one dummy row per level.
-  cox_data$NHG <- factor(cox_data$NHG)
-  cox_data$LN  <- factor(cox_data$LN)
+  # by BOTH coxph() and FGR() instead of one dummy row per level.
+  cox_data$NHG        <- factor(cox_data$NHG)
+  cox_data$LN         <- factor(cox_data$LN)
+  cox_data$ROR_groups <- relevel(factor(cox_data$ROR_groups), ref = "Low risk")
   if (COHORT_NAME == "All") {
     cox_data$ER   <- factor(cox_data$ER)
     cox_data$PR   <- factor(cox_data$PR)
     cox_data$HER2 <- factor(cox_data$HER2)
   }
   
-  mvcox_models <- compute_mvcox_models(
-    data          = cox_data,
-    mrs_col       = "MeRS",
-    ror_col       = "ROR_score",
-    clinical_vars = clinical_vars,
-    time_col      = "RFi_years",
-    event_col     = "RFi_event"
+  # ROR variants looped over by both 9.4 and 9.5 below
+  ror_variants <- list(
+    score = list(col = "ROR_score",  label = "ROR",       suffix = "_ror"),
+    group = list(col = "ROR_groups", label = "ROR group", suffix = "_rorgroup")
   )
+  FOREST_SUFFIX <- ""# if (SCALE_CONTINUOUS_FOR_FOREST) "_scaled" else "_raw"
   
-  plot_forest_ggforest(mvcox_models[["Clinical only"]], data = cox_data,
-                       cohort = COHORT_NAME, title = "Clinical only",
-                       plot_dir = current_output_dir, fname = "forest_clinical_only.pdf")
-  plot_forest_ggforest(mvcox_models[["MeRS + Clinical"]], data = cox_data,
-                       cohort = COHORT_NAME, title = "MeRS + Clinical",
-                       plot_dir = current_output_dir, fname = "forest_mers_clinical.pdf")
-  plot_forest_ggforest(mvcox_models[["MeRS + ROR + Clinical"]], data = cox_data,
-                       cohort = COHORT_NAME, title = "MeRS + ROR + Clinical",
-                       plot_dir = current_output_dir, fname = "forest_mers_ror_clinical.pdf")
-  plot_forest_ggforest(mvcox_models[["MeRS + ROR"]], data = cox_data,
-                       cohort = COHORT_NAME, title = "MeRS + ROR",
-                       plot_dir = current_output_dir, fname = "forest_mers_ror.pdf")
+  ## ==========================================================================
+  ## 9.4  Multivariable Cox forest plots (cause-specific, RFi outcome)
+  ## ==========================================================================
+  for (v in ror_variants) {
+    
+    cox_models <- compute_mvcox_models(
+      data          = cox_data,
+      mrs_col       = "MeRS",
+      ror_col       = v$col,
+      clinical_vars = clinical_vars,
+      time_col      = "RFi_years",
+      event_col     = "RFi_event"
+    )
+    
+    # "Clinical only" / "MeRS + Clinical" don't involve ROR -- plot once only
+    if (v$col == "ROR_score") {
+      plot_forest_ggforest(cox_models[["Clinical only"]], data = cox_data,
+                           cohort = COHORT_NAME, title = "Clinical only",
+                           plot_dir = current_output_dir,
+                           fname = paste0("forest_clinical_only", FOREST_SUFFIX, ".pdf"))
+      plot_forest_ggforest(cox_models[["MeRS + Clinical"]], data = cox_data,
+                           cohort = COHORT_NAME, title = "MeRS + Clinical",
+                           plot_dir = current_output_dir,
+                           fname = paste0("forest_mers_clinical", FOREST_SUFFIX, ".pdf"))
+    }
+    
+    plot_forest_ggforest(cox_models[["MeRS + ROR"]], data = cox_data,
+                         cohort = COHORT_NAME, title = paste0("MeRS + ", v$label),
+                         plot_dir = current_output_dir,
+                         fname = paste0("forest_mers", v$suffix, FOREST_SUFFIX, ".pdf"))
+    plot_forest_ggforest(cox_models[["MeRS + ROR + Clinical"]], data = cox_data,
+                         cohort = COHORT_NAME, title = paste0("MeRS + ", v$label, " + Clinical"),
+                         plot_dir = current_output_dir,
+                         fname = paste0("forest_mers", v$suffix, "_clinical", FOREST_SUFFIX, ".pdf"))
+  }
   
-} else {
-  cat("  'ROR_score'/'ROR_groups' not found or sample IDs don't match -- skipping ROR agreement/CIF/KM/forest plots.\n")
+  ## ==========================================================================
+  ## 9.5  Multivariable Fine-Gray forest plots (subdistribution hazard,
+  ##      competing-risk outcome). Same cox_data/covariates as 9.4 -- only the
+  ##      outcome columns differ.
+  ## ==========================================================================
+  for (v in ror_variants) {
+    
+    fg_models <- compute_mvfg_models(
+      data          = cox_data,
+      mrs_col       = "MeRS",
+      ror_col       = v$col,
+      clinical_vars = clinical_vars,
+      time_col      = "time_to_CompRisk_event",
+      event_col     = "CompRisk_event_coded",
+      cause         = 1
+    )
+    
+    if (v$col == "ROR_score") {
+      plot_forest_finegray(fg_models[["Clinical only"]], cohort = COHORT_NAME,
+                           title = "Clinical only", plot_dir = current_output_dir,
+                           fname = paste0("forest_fg_clinical_only", FOREST_SUFFIX, ".pdf"))
+      plot_forest_finegray(fg_models[["MeRS + Clinical"]], cohort = COHORT_NAME,
+                           title = "MeRS + Clinical", plot_dir = current_output_dir,
+                           fname = paste0("forest_fg_mers_clinical", FOREST_SUFFIX, ".pdf"))
+    }
+    
+    plot_forest_finegray(fg_models[["MeRS + ROR"]], cohort = COHORT_NAME,
+                         title = paste0("MeRS + ", v$label), plot_dir = current_output_dir,
+                         fname = paste0("forest_fg_mers", v$suffix, FOREST_SUFFIX, ".pdf"))
+    plot_forest_finegray(fg_models[["MeRS + ROR + Clinical"]], cohort = COHORT_NAME,
+                         title = paste0("MeRS + ", v$label, " + Clinical"), plot_dir = current_output_dir,
+                         fname = paste0("forest_fg_mers", v$suffix, "_clinical", FOREST_SUFFIX, ".pdf"))
+  }
 }
-
 ################################################################################
 # 10. CORRELATION OF PREDICTED RISKS ACROSS MODELS (TEST SET)
 ################################################################################

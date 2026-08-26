@@ -74,6 +74,88 @@ cat(sprintf("Train (All): %d / %d samples NOT found in Rel7\n", n_train_missing_
 cat(sprintf("Test  (All): %d / %d samples NOT found in Rel7\n", n_test_missing_rel7, length(test_ids)))
 
 ################################################################################
+# Save alternative test set:
+# same structure as rel4 test, updated outcomes from rel7
+################################################################################
+
+# Keep only test samples available in rel7
+clinical_test_rel7 <- clinical_test[
+  clinical_test$Sample %in% clinical_rel7$Sample,
+]
+
+# Match rel7 rows to test-set order
+idx <- match(clinical_test_rel7$Sample, clinical_rel7$Sample)
+
+# Check that every selected sample matched exactly
+sum(is.na(idx))
+
+# Update outcomes from rel7
+clinical_test_rel7$OS_event  <- clinical_rel7$oas_event[idx]
+clinical_test_rel7$RFi_event <- clinical_rel7$rfi_event[idx]
+clinical_test_rel7$OS_years  <- clinical_rel7$oas_years[idx]
+clinical_test_rel7$RFi_years <- clinical_rel7$rfi_years[idx]
+
+# Keep only ER+HER2- cohort
+clinical_test_rel7 <- clinical_test_rel7[
+  clinical_test_rel7$Group == "ER+HER2-",
+]
+
+################################################################################
+# BACKFILL MISSING REL7 RFI OUTCOMES FROM REL4
+#
+# Six ER+HER2- test-set patients have missing RFI outcome information in rel7
+# (both RFi_event and RFi_years are NA), although valid RFI information is
+# available for these same patients in the original rel4 test set.
+#
+# For these six patients only, RFi_event and RFi_years are therefore carried
+# forward from rel4. All other patients use rel7 RFI outcomes, and OS outcomes
+# remain those from rel7 for all patients.
+################################################################################
+
+missing_rfi <- is.na(clinical_test_rel7$RFi_event) |
+  is.na(clinical_test_rel7$RFi_years)
+
+missing_rfi_ids <- clinical_test_rel7$Sample[missing_rfi]
+
+cat("RFI outcomes backfilled from rel4:", sum(missing_rfi), "\n")
+print(missing_rfi_ids)
+
+rel4_idx <- match(
+  clinical_test_rel7$Sample[missing_rfi],
+  clinical_test$Sample
+)
+
+clinical_test_rel7$RFi_event[missing_rfi] <- clinical_test$RFi_event[rel4_idx]
+clinical_test_rel7$RFi_years[missing_rfi] <- clinical_test$RFi_years[rel4_idx]
+
+# Final outcome missingness check
+colSums(is.na(
+  clinical_test_rel7[, c(
+    "OS_event",
+    "RFi_event",
+    "OS_years",
+    "RFi_years"
+  )]
+))
+
+View(clinical_test_rel7)
+table(clinical_test_rel7$RFi_event)
+# Save updated clinical test set
+write_csv(
+  clinical_test_rel7,
+  "./Data/Clinical/test_clinical_rel7.csv"
+)
+
+dim(clinical_test_rel7)
+
+# Save matching test-set IDs
+rel7_test_ids <- clinical_test_rel7$Sample
+save(
+  rel7_test_ids,
+  file = "./Data/Clinical/test_ids_rel7.RData"
+)
+
+################################################################################
 # SUBSET EACH RELEASE x SET, DEFINE COMPETING-RISK OUTCOME
 ################################################################################
 

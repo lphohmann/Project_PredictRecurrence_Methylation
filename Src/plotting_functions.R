@@ -1508,6 +1508,135 @@ plot_forest_ggforest <- function(cox_model, data, cohort = NULL, title = NULL,
 }
 
 ################################################################################
+# MULTIVARIABLE FINE-GRAY MODELS
+################################################################################
+
+compute_mvfg_models <- function(data,
+                                mrs_col       = "MeRS",
+                                ror_col       = "ROR_score",
+                                clinical_vars = c("Age", "Size.mm", "NHG", "LN"),
+                                time_col      = "time_to_CompRisk_event",
+                                event_col     = "CompRisk_event_coded",
+                                cause         = 1) {
+  build_formula <- function(vars) {
+    as.formula(
+      paste0(
+        "Hist(", time_col, ", ", event_col, ") ~ ",
+        paste(vars, collapse = " + ")
+      )
+    )
+  }
+  specs <- list(
+    "Clinical only"         = clinical_vars,
+    "MeRS + Clinical"       = c(mrs_col, clinical_vars),
+    "MeRS + ROR"            = c(mrs_col, ror_col),
+    "MeRS + ROR + Clinical" = c(mrs_col, ror_col, clinical_vars)
+  )
+  models <- lapply(specs, function(vars) {
+    riskRegression::FGR(
+      formula = build_formula(vars),
+      data    = data,
+      cause   = cause
+    )
+  })
+  
+  models
+}
+################################################################################
+# FOREST PLOT FOR MULTIVARIABLE FINE-GRAY MODEL
+################################################################################
+
+plot_forest_finegray <- function(fg_model, cohort = NULL, title = NULL,
+                                 plot_dir = NULL, fname = NULL) {
+  
+  # Extract underlying cmprsk::crr fit
+  fit <- fg_model$crrFit
+  
+  beta <- fit$coef
+  se   <- sqrt(diag(fit$var))
+  
+  forest_data <- data.frame(
+    term  = names(beta),
+    sHR   = exp(beta),
+    lower = exp(beta - 1.96 * se),
+    upper = exp(beta + 1.96 * se),
+    p     = 2 * pnorm(abs(beta / se), lower.tail = FALSE)
+  )
+  
+  forest_data$term <- factor(
+    forest_data$term,
+    levels = rev(forest_data$term)
+  )
+  
+  forest_data$label <- sprintf(
+    "%.2f (%.2f–%.2f), p=%s",
+    forest_data$sHR,
+    forest_data$lower,
+    forest_data$upper,
+    ifelse(forest_data$p < 0.001, "<0.001",
+           sprintf("%.3f", forest_data$p))
+  )
+  
+  plot_title <- if (!is.null(title)) title else "Multivariable Fine-Gray model"
+  main_title <- paste0(cohort, if (!is.null(cohort)) ": " else "", plot_title)
+  
+  text_x <- max(forest_data$upper) * 1.3
+  
+  p <- ggplot2::ggplot(
+    forest_data,
+    ggplot2::aes(x = sHR, y = term)
+  ) +
+    ggplot2::geom_vline(xintercept = 1, linetype = 2) +
+    ggplot2::geom_errorbar(
+      ggplot2::aes(xmin = lower, xmax = upper),
+      width = 0.2
+    ) +
+    ggplot2::geom_point(size = 2.5) +
+    ggplot2::geom_text(
+      ggplot2::aes(x = text_x, label = label),
+      hjust = 0,
+      size = 3.3
+    ) +
+    ggplot2::scale_x_log10(
+      limits = c(
+        min(forest_data$lower) * 0.8,
+        text_x * 4
+      )
+    ) +
+    ggplot2::labs(
+      title = main_title,
+      x = "Subdistribution hazard ratio (sHR)",
+      y = NULL
+    ) +
+    ggplot2::theme_bw()
+  
+  if (!is.null(plot_dir)) {
+    dir.create(plot_dir, recursive = TRUE, showWarnings = FALSE)
+    
+    if (is.null(fname)) {
+      fname <- paste0(
+        "forest_fg_",
+        gsub("[^A-Za-z0-9]", "_", plot_title),
+        ".pdf"
+      )
+    }
+    
+    n_terms <- length(beta)
+    
+    ggplot2::ggsave(
+      file.path(plot_dir, fname),
+      p,
+      width = 8,
+      height = max(4, 0.45 * n_terms + 2)
+    )
+    
+    cat(sprintf("  Saved: %s\n", fname))
+  }
+  
+  invisible(p)
+}
+
+################################################################################
 # 12. OBSERVED vs EXPECTED (O/E) TABLE
 ################################################################################
 

@@ -28,8 +28,8 @@ if (length(args) == 1) COHORT_NAME <- args[1]
 ################################################################################
 SCRIPT_NAME <- "4_FinalModel_Testset_Predictions"
 
-INFILE_METHYLATION <- "./Data/Molecular/test_methylation.csv"
-INFILE_CLINICAL    <- "./Data/Clinical/test_clinical.csv"
+INFILE_METHYLATION <- "./Data/Molecular/test_methylation.csv" 
+INFILE_CLINICAL    <- "./Data/Clinical/test_clinical.csv" 
 INFILE_DEPLOY       <- paste0("./Output/", COHORT_NAME, "/2_FinalModel_Fitting/deployment_object.RData")
 
 COHORT_TEST_IDS <- list(
@@ -44,7 +44,7 @@ dir.create(current_output_dir, recursive = TRUE, showWarnings = FALSE)
 ################################################################################
 # LOGGING
 ################################################################################
-LOGGING <- TRUE
+LOGGING <- FALSE
 
 if (LOGGING) {
   log_path <- file.path(current_output_dir,"run.log")
@@ -73,8 +73,8 @@ deployment_object <- loadRData(INFILE_DEPLOY)
 ################################################################################
 # LOAD DATA
 ################################################################################
-test_ids <- read_csv(COHORT_TEST_IDS[[COHORT_NAME]], col_names = FALSE, show_col_types = FALSE)[[1]]
 
+test_ids <- read_csv(COHORT_TEST_IDS[[COHORT_NAME]], col_names = FALSE, show_col_types = FALSE)[[1]]
 clinical_full <- load_clinical_data(test_ids, INFILE_CLINICAL)
 beta_matrix   <- load_methylation_data(test_ids, INFILE_METHYLATION)
 
