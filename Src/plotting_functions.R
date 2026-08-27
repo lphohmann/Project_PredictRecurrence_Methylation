@@ -905,54 +905,54 @@ plot_calibration_stratos <- function(data, models, horizon,
 ################################################################################
 # RISK-GROUP CUMULATIVE INCIDENCE PLOT (Aalen-Johansen, by dichotomized group)
 ################################################################################
-
-plot_risk_group_cif <- function(data, time_col, event_col, group_col,
-                                model_label, cohort = NULL, cause = 1,
-                                x_max = 10, plot_dir = NULL) {
-  
-  cat(sprintf("Creating cumulative incidence plot for %s...\n", model_label))
-  
-  ci_fit <- cmprsk::cuminc(
-    ftime   = data[[time_col]],
-    fstatus = data[[event_col]],
-    group   = data[[group_col]]
-  )
-  
-  keep <- grep(paste0(" ", cause, "$"), names(ci_fit), value = TRUE)
-  plot_data <- do.call(rbind, lapply(keep, function(nm) {
-    entry <- ci_fit[[nm]]
-    data.frame(time = entry$time, est = entry$est,
-               group = sub(paste0(" ", cause, "$"), "", nm))
-  }))
-  
-  # Gray's test p-value (row order in $Tests corresponds to cause order)
-  gray_p <- tryCatch(ci_fit$Tests[cause, "pv"], error = function(e) NA)
-  
-  group_colors <- c("High risk" = "#B2182B", "Low risk" = "#2166AC")
-  
-  p <- ggplot(plot_data, aes(x = time, y = est, color = group)) +
-    geom_step(linewidth = 1.1) +
-    scale_x_continuous(breaks = seq(0, x_max, 2), limits = c(0, x_max)) +
-    scale_y_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.2)) +
-    scale_color_manual(values = group_colors) +
-    labs(
-      title    = paste0(cohort, ": ", model_label, " Risk Groups"),
-      subtitle = sprintf("Cumulative incidence (Aalen-Johansen), cause %d | Gray's test p=%.3g",
-                         cause, gray_p),
-      x = "Time Since Diagnosis (years)", y = "Cumulative Incidence", color = "Risk group"
-    ) +
-    get_publication_theme() +
-    theme(legend.position = "top")
-  
-  if (!is.null(plot_dir)) {
-    if (!dir.exists(plot_dir)) dir.create(plot_dir, recursive = TRUE)
-    fname <- paste0("cif_", gsub(" ", "_", tolower(model_label)), ".pdf")
-    ggsave(file.path(plot_dir, fname), p, width = 7, height = 5)
-    cat(sprintf("  Saved: %s\n", fname))
-  }
-  
-  invisible(p)
-}
+# 
+# plot_risk_group_cif <- function(data, time_col, event_col, group_col,
+#                                 model_label, cohort = NULL, cause = 1,
+#                                 x_max = 10, plot_dir = NULL) {
+#   
+#   cat(sprintf("Creating cumulative incidence plot for %s...\n", model_label))
+#   
+#   ci_fit <- cmprsk::cuminc(
+#     ftime   = data[[time_col]],
+#     fstatus = data[[event_col]],
+#     group   = data[[group_col]]
+#   )
+#   
+#   keep <- grep(paste0(" ", cause, "$"), names(ci_fit), value = TRUE)
+#   plot_data <- do.call(rbind, lapply(keep, function(nm) {
+#     entry <- ci_fit[[nm]]
+#     data.frame(time = entry$time, est = entry$est,
+#                group = sub(paste0(" ", cause, "$"), "", nm))
+#   }))
+#   
+#   # Gray's test p-value (row order in $Tests corresponds to cause order)
+#   gray_p <- tryCatch(ci_fit$Tests[cause, "pv"], error = function(e) NA)
+#   
+#   group_colors <- c("High risk" = "#B2182B", "Low risk" = "#2166AC")
+#   
+#   p <- ggplot(plot_data, aes(x = time, y = est, color = group)) +
+#     geom_step(linewidth = 1.1) +
+#     scale_x_continuous(breaks = seq(0, x_max, 2), limits = c(0, x_max)) +
+#     scale_y_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.2)) +
+#     scale_color_manual(values = group_colors) +
+#     labs(
+#       title    = paste0(cohort, ": ", model_label, " Risk Groups"),
+#       subtitle = sprintf("Cumulative incidence (Aalen-Johansen), cause %d | Gray's test p=%.3g",
+#                          cause, gray_p),
+#       x = "Time Since Diagnosis (years)", y = "Cumulative Incidence", color = "Risk group"
+#     ) +
+#     get_publication_theme() +
+#     theme(legend.position = "top")
+#   
+#   if (!is.null(plot_dir)) {
+#     if (!dir.exists(plot_dir)) dir.create(plot_dir, recursive = TRUE)
+#     fname <- paste0("cif_", gsub(" ", "_", tolower(model_label)), ".pdf")
+#     ggsave(file.path(plot_dir, fname), p, width = 7, height = 5)
+#     cat(sprintf("  Saved: %s\n", fname))
+#   }
+#   
+#   invisible(p)
+# }
 
 
 ################################################################################
@@ -963,23 +963,11 @@ plot_cif_grid_with_risktable <- function(data, models, horizons,
                                          event_col = "CompRisk_event_coded",
                                          group_col_pattern = "group_%s_%dy",
                                          plot_dir = NULL,
-                                         fname = "cif_risk_groups.pdf") {
+                                         fname = "cif_risk_groups.pdf",
+                                         y_max = 1) {
   # models: named vector e.g. c(clin = "Clinical", mrs = "MRS", combined = "Combined")
   
   at_risk_counts <- function(times, at_years) sapply(at_years, function(y) sum(times >= y))
-  
-  # Shared y-axis max across all panels
-  y_max <- 0
-  for (t in horizons) {
-    for (mk in names(models)) {
-      gcol <- sprintf(group_col_pattern, mk, t)
-      if (!gcol %in% colnames(data)) next
-      ci_tmp <- cmprsk::cuminc(ftime = data[[time_col]], fstatus = data[[event_col]],
-                               group = data[[gcol]])
-      y_max <- max(y_max, sapply(ci_tmp[1:2], function(x) max(x$est, na.rm = TRUE)))
-    }
-  }
-  y_max <- ceiling(y_max * 10) / 10
   
   if (!is.null(plot_dir)) {
     dir.create(plot_dir, recursive = TRUE, showWarnings = FALSE)
@@ -1002,16 +990,22 @@ plot_cif_grid_with_risktable <- function(data, models, horizons,
       counts <- table(factor(data[[gcol]], levels = c("High risk", "Low risk")))
       ci <- cmprsk::cuminc(ftime = data[[time_col]], fstatus = data[[event_col]],
                            group = data[[gcol]])
+      
+      # Gray's test for cause 1 (High vs Low) -- same source as in plot_cif_combined_groups
+      gray_p <- ci$Tests["1", "pv"]
+      
       names(ci)[1:2] <- c(sprintf("High (n=%d)", counts["High risk"]),
                           sprintf("Low  (n=%d)", counts["Low risk"]))
       
-      plot(ci[1:2], col = c("#B2182B", "#2166AC"), lty = 1:2, lwd = 2,
+      plot(ci[1:2], col = c("#B2182B", "#2166AC"), lty = 1, lwd = 2,
            xlim = c(0, t), ylim = c(0, y_max), xaxt = "n", xlab = "",
            ylab = if (mk == names(models)[1]) "Cumulative incidence" else "",
-           main = sprintf("%s | Year %d", models[mk], t), cex.main = 1.05, wh = c(0, -1))
+           main = sprintf("%s | Year %d\nGray's p = %s",
+                          models[mk], t, format.pval(gray_p, digits = 2)),
+           cex.main = 1.05, wh = c(0, -1))
       axis(1, at = year_ticks)
       legend("topleft", legend = names(ci)[1:2], col = c("#B2182B", "#2166AC"),
-             lty = 1:2, lwd = 2, bty = "n", cex = 0.75)
+             lty = 1, lwd = 2, bty = "n", cex = 0.75)
     }
     
     for (mk in names(models)) {
@@ -1033,7 +1027,6 @@ plot_cif_grid_with_risktable <- function(data, models, horizons,
   }
 }
 
-
 ################################################################################
 # CIF BY COMBINED RISK GROUPS (e.g. Clinical x MRS, MRS x ROR) + AT-RISK TABLE
 ################################################################################
@@ -1042,7 +1035,8 @@ plot_cif_combined_groups <- function(data, group_col_a, group_col_b,
                                      time_col, event_col,
                                      outcome_label, title_prefix,
                                      colors = c("#B2182B", "#EF8A62", "#67A9CF", "#2166AC"),
-                                     show_risktable = TRUE) {
+                                     show_risktable = TRUE,
+                                     y_max = 1) {
   # Combined stratum per patient, e.g. "High.High", "High.Low", "Low.High", "Low.Low"
   combined <- interaction(data[[group_col_a]], data[[group_col_b]], sep = " / ", drop = TRUE)
   counts   <- table(combined)
@@ -1067,6 +1061,7 @@ plot_cif_combined_groups <- function(data, group_col_a, group_col_b,
   
   plot(ci[cause1_idx], col = cols, lty = ltys, lwd = 2,
        xlab = if (show_risktable) "" else "Years", ylab = "Cumulative incidence",
+       ylim = c(0, y_max),
        main = sprintf("%s | %s\n%s vs %s | Gray's test p = %s",
                       title_prefix, outcome_label, label_a, label_b,
                       format.pval(gray_p, digits = 2)),
