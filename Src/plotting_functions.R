@@ -1030,13 +1030,17 @@ plot_cif_grid_with_risktable <- function(data, models, horizons,
 ################################################################################
 # CIF BY COMBINED RISK GROUPS (e.g. Clinical x MRS, MRS x ROR) + AT-RISK TABLE
 ################################################################################
+################################################################################
+# CIF BY COMBINED RISK GROUPS (e.g. Clinical x MRS, MRS x ROR) + AT-RISK TABLE
+################################################################################
 plot_cif_combined_groups <- function(data, group_col_a, group_col_b,
                                      label_a, label_b,
                                      time_col, event_col,
                                      outcome_label, title_prefix,
                                      colors = c("#B2182B", "#EF8A62", "#67A9CF", "#2166AC"),
                                      show_risktable = TRUE,
-                                     y_max = 1) {
+                                     y_max = 1,
+                                     x_max = NULL) {
   # Combined stratum per patient, e.g. "High.High", "High.Low", "Low.High", "Low.Low"
   combined <- interaction(data[[group_col_a]], data[[group_col_b]], sep = " / ", drop = TRUE)
   counts   <- table(combined)
@@ -1056,10 +1060,16 @@ plot_cif_combined_groups <- function(data, group_col_a, group_col_b,
   cols  <- colors[seq_len(n_groups)]
   ltys  <- rep(1:2, length.out = n_groups)
   
+  # Shared x-range for BOTH the curve panel and the at-risk table below it, so
+  # their tick marks line up -- falls back to the full follow-up time in the
+  # data if x_max isn't supplied (same auto behavior as before this change)
+  max_t <- if (!is.null(x_max)) x_max else max(data[[time_col]], na.rm = TRUE)
+  
   if (show_risktable) layout(matrix(1:2, nrow = 2), heights = c(3, 1))
   par(mar = c(if (show_risktable) 1 else 4, 4, 4, 1))
   
   plot(ci[cause1_idx], col = cols, lty = ltys, lwd = 2,
+       xlim = c(0, max_t),
        xlab = if (show_risktable) "" else "Years", ylab = "Cumulative incidence",
        ylim = c(0, y_max),
        main = sprintf("%s | %s\n%s vs %s | Gray's test p = %s",
@@ -1070,12 +1080,14 @@ plot_cif_combined_groups <- function(data, group_col_a, group_col_b,
   #       bty = "n", cex = 0.75)
   
   if (show_risktable) {
-    max_t <- max(data[[time_col]], na.rm = TRUE)
-    year_ticks <- pretty(c(0, max_t))
+    # One tick/column per integer year (0:max_t), matching plot_cif_grid_with_risktable
+    # exactly -- previously used pretty(), which picks round-ish breaks (e.g. 0,2,4,6,8)
+    # rather than every year, so the at-risk table had fewer columns than the grid version
+    year_ticks <- 0:max_t
     axis(1, at = year_ticks)
     
     par(mar = c(2, 4, 0.5, 1))
-    plot(0, type = "n", xlim = range(year_ticks), ylim = c(0, 1), axes = FALSE, xlab = "", ylab = "")
+    plot(0, type = "n", xlim = c(0, max_t), ylim = c(0, 1), axes = FALSE, xlab = "", ylab = "")
     strata <- levels(combined)
     y_pos  <- seq(0.9, 0.1, length.out = n_groups)
     for (i in seq_len(n_groups)) {

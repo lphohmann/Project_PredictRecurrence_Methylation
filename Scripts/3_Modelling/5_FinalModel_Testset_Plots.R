@@ -313,7 +313,7 @@ dev.off()
 pdf(file.path(current_output_dir, "cif_vs_clinical_riskgroups_rfi.pdf"), width = 8, height = 7, onefile = TRUE)
 
 plot_cif_combined_groups(
-  fgr_data, y_max = 0.5,
+  fgr_data, y_max = 0.5, x_max = 5,
   group_col_a = paste0("group_clin_", HORIZON_5, "y"), group_col_b = paste0("group_mrs_", HORIZON_5, "y"),
   label_a = "Clinical", label_b = "MRS",
   time_col = "RFi_years", event_col = "RFi_event",
@@ -321,7 +321,7 @@ plot_cif_combined_groups(
 )
 if (!is.na(HORIZON_8)) {
   plot_cif_combined_groups(
-    fgr_data, y_max = 0.5,
+    fgr_data, y_max = 0.5, x_max = 8,
     group_col_a = paste0("group_clin_", HORIZON_8, "y"), group_col_b = paste0("group_mrs_", HORIZON_8, "y"),
     label_a = "Clinical", label_b = "MRS",
     time_col = "RFi_years", event_col = "RFi_event",
@@ -436,7 +436,7 @@ if (!HAVE_ROR) {
   pdf(file.path(current_output_dir, "cif_vs_ror_riskgroups_rfi.pdf"), width = 8, height = 7, onefile = TRUE)
   
   plot_cif_combined_groups(
-    fgr_data_ror, y_max = 0.5,
+    fgr_data_ror, y_max = 0.5, x_max = 5,
     group_col_a = "ROR_groups", group_col_b = paste0("group_mrs_", HORIZON_5, "y"),
     label_a = "ROR", label_b = "MRS",
     time_col = "RFi_years", event_col = "RFi_event",
@@ -444,7 +444,7 @@ if (!HAVE_ROR) {
   )
   if (!is.na(HORIZON_8)) {
     plot_cif_combined_groups(
-      fgr_data_ror, y_max = 0.5,
+      fgr_data_ror, y_max = 0.5, x_max = 8,
       group_col_a = "ROR_groups", group_col_b = paste0("group_mrs_", HORIZON_8, "y"),
       label_a = "ROR", label_b = "MRS",
       time_col = "RFi_years", event_col = "RFi_event",
@@ -617,6 +617,166 @@ if (exists("fgr_data_ror")) {
   }
   dev.off()
 }
+
+################################################################################
+# 12c. CIF BY TREATMENT GROUP
+################################################################################
+cat("\n========== 12c. CIF BY TREATMENT GROUP ==========\n")
+
+################################################################################
+# 12c.1 CLINICAL RISK GROUPS, SPLIT BY TREATMENT
+################################################################################
+pdf(file.path(current_output_dir, "cif_clinical_riskgroups_bytreatment.pdf"),
+    width = 8, height = 7, onefile = TRUE)
+
+for (tg in treat_groups) {
+  
+  data_sub <- fgr_data[
+    !is.na(fgr_data$Treatment) & fgr_data$Treatment == tg,
+  ]
+  
+  cat(sprintf("  Clinical | Treatment = %s (n = %d)\n", tg, nrow(data_sub)))
+  
+  for (t in RISK_GROUP_HORIZONS) {
+    
+    plot_cif_grid_with_risktable(
+      data_sub,
+      models = c(clin = paste0("Clinical | ", tg)),
+      horizons = t,
+      time_col = "time_to_CompRisk_event",
+      event_col = "CompRisk_event_coded",
+      plot_dir = NULL,
+      y_max = 0.5
+    )
+  }
+}
+
+dev.off()
+
+
+################################################################################
+# 12c.2 MRS RISK GROUPS, SPLIT BY TREATMENT
+################################################################################
+pdf(file.path(current_output_dir, "cif_mrs_riskgroups_bytreatment.pdf"),
+    width = 8, height = 7, onefile = TRUE)
+
+for (tg in treat_groups) {
+  
+  data_sub <- fgr_data[
+    !is.na(fgr_data$Treatment) & fgr_data$Treatment == tg,
+  ]
+  
+  cat(sprintf("  MRS | Treatment = %s (n = %d)\n", tg, nrow(data_sub)))
+  
+  for (t in RISK_GROUP_HORIZONS) {
+    
+    plot_cif_grid_with_risktable(
+      data_sub,
+      models = c(mrs = paste0("MRS | ", tg)),
+      horizons = t,
+      time_col = "time_to_CompRisk_event",
+      event_col = "CompRisk_event_coded",
+      plot_dir = NULL,
+      y_max = 0.5
+    )
+  }
+}
+
+dev.off()
+
+## ============================================================================
+## 12c. CIF by combined Clinical x MRS groups, by treatment
+## ============================================================================
+pdf(file.path(current_output_dir, "cif_vs_clinical_riskgroups_bytreatment.pdf"),
+    width = 8, height = 7, onefile = TRUE)
+
+for (tg in treat_groups) {
+  
+  data_sub <- fgr_data[
+    !is.na(fgr_data$Treatment) & fgr_data$Treatment == tg,
+  ]
+  
+  cat(sprintf("  Treatment = %s (n = %d)\n", tg, nrow(data_sub)))
+  
+  plot_cif_combined_groups(
+    data_sub,
+    y_max = 0.5,
+    x_max = 5,
+    group_col_a = paste0("group_clin_", HORIZON_5, "y"),
+    group_col_b = paste0("group_mrs_", HORIZON_5, "y"),
+    label_a = "Clinical",
+    label_b = "MRS",
+    time_col = "time_to_CompRisk_event",
+    event_col = "CompRisk_event_coded",
+    outcome_label = "Recurrence",
+    title_prefix = paste0(COHORT_NAME, " | ", tg, " | Year ", HORIZON_5)
+  )
+  
+  if (!is.na(HORIZON_8)) {
+    plot_cif_combined_groups(
+      data_sub,
+      y_max = 0.5,
+      x_max = 8,
+      group_col_a = paste0("group_clin_", HORIZON_8, "y"),
+      group_col_b = paste0("group_mrs_", HORIZON_8, "y"),
+      label_a = "Clinical",
+      label_b = "MRS",
+      time_col = "time_to_CompRisk_event",
+      event_col = "CompRisk_event_coded",
+      outcome_label = "Recurrence",
+      title_prefix = paste0(COHORT_NAME, " | ", tg, " | Year ", HORIZON_8)
+    )
+  }
+}
+
+dev.off()
+
+## ==========================================================================
+## 12d. CIF by combined ROR x MRS groups, by treatment
+## ==========================================================================
+pdf(file.path(current_output_dir, "cif_vs_ror_riskgroups_bytreatment.pdf"),
+    width = 8, height = 7, onefile = TRUE)
+
+for (tg in treat_groups) {
+  
+  data_sub <- fgr_data_ror[
+    !is.na(fgr_data_ror$Treatment) & fgr_data_ror$Treatment == tg,
+  ]
+  
+  cat(sprintf("  Treatment = %s (n = %d)\n", tg, nrow(data_sub)))
+  
+  plot_cif_combined_groups(
+    data_sub,
+    y_max = 0.5,
+    x_max = 5,
+    group_col_a = "ROR_groups",
+    group_col_b = paste0("group_mrs_", HORIZON_5, "y"),
+    label_a = "ROR",
+    label_b = "MRS",
+    time_col = "time_to_CompRisk_event",
+    event_col = "CompRisk_event_coded",
+    outcome_label = "Recurrence",
+    title_prefix = paste0(COHORT_NAME, " | ", tg, " | Year ", HORIZON_5)
+  )
+  
+  if (!is.na(HORIZON_8)) {
+    plot_cif_combined_groups(
+      data_sub,
+      y_max = 0.5,
+      x_max = 8,
+      group_col_a = "ROR_groups",
+      group_col_b = paste0("group_mrs_", HORIZON_8, "y"),
+      label_a = "ROR",
+      label_b = "MRS",
+      time_col = "time_to_CompRisk_event",
+      event_col = "CompRisk_event_coded",
+      outcome_label = "Recurrence",
+      title_prefix = paste0(COHORT_NAME, " | ", tg, " | Year ", HORIZON_8)
+    )
+  }
+}
+
+dev.off()
 
 ################################################################################
 # 15. MeRS vs CLINICAL VARIABLES — CORRELATION / ASSOCIATION
