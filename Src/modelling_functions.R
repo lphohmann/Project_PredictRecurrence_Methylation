@@ -1014,33 +1014,49 @@ assess_finegray_stability_threefg <- function(outer_fold_results, verbose = TRUE
 ################################################################################
 # END OF HELPER FUNCTIONS
 ################################################################################
-
 compute_risk_cutoffs <- function(model, model_data, fgr_data,
-                                 cutoff_time_points) {
+                                 cutoff_time_points,
+                                 model_label = NULL,
+                                 output_dir  = NULL) {
   cutoffs    <- list()
   diag_rows  <- list()
+  
+  # Only save real output if a label + output dir are given -- otherwise
+  # behaves exactly as before (plot discarded via pdf(NULL))
+  save_plots <- !is.null(model_label) && !is.null(output_dir)
+  
+  if (save_plots) {
+    plot_outfile <- file.path(output_dir, paste0("predictiveness_curve_", model_label, ".pdf"))
+    pdf(plot_outfile, width = 6, height = 6, onefile = TRUE)  # one file, one page per time point
+  }
   
   for (t in cutoff_time_points) {
     risk <- as.numeric(
       predictRisk(model, newdata = fgr_data, times = t, cause = 1)[, 1]
     )
     
-    # plotpredictiveness() draws a plot as a side effect even when you only
-    # want the threshold value — redirect graphics to a null device to suppress it
-    pdf(NULL)
+    if (!save_plots) pdf(NULL)  # suppress, as before
+    
     threshold <- plotpredictiveness(
       risk   = risk,
       marker = risk,
       status = fgr_data$RFi_event
     )
-    dev.off()
+    
+    if (save_plots) {
+      # plotpredictiveness() has no time-point label built in -- add one
+      # while the page is still open, so each page in the PDF is identifiable
+      title(sub = paste0(model_label, " | ", t, "-year"))
+    } else {
+      dev.off()
+    }
     
     risk_group <- ifelse(risk >= as.numeric(threshold), "High risk", "Low risk")
     counts     <- table(factor(risk_group, levels = c("High risk", "Low risk")))
     
-    #cutoffs[[paste0(t, "_year")]] <- threshold
     cutoffs[[paste0(t, "_year")]] <- unname(as.numeric(threshold))
     diag_rows[[length(diag_rows) + 1]] <- data.frame(
+      model            = model_label,
       time             = t,
       threshold_value  = as.numeric(threshold),
       threshold_pctile = as.numeric(gsub("%", "", names(threshold))),
@@ -1049,9 +1065,20 @@ compute_risk_cutoffs <- function(model, model_data, fgr_data,
     )
   }
   
+  if (save_plots) dev.off()
+  
+  diagnostics <- do.call(rbind, diag_rows)
+  
+  if (save_plots) {
+    csv_outfile <- file.path(output_dir, paste0("risk_cutoffs_", model_label, ".csv"))
+    write.csv(diagnostics, csv_outfile, row.names = FALSE)
+    cat(sprintf("  Saved: %s\n", plot_outfile))
+    cat(sprintf("  Saved: %s\n", csv_outfile))
+  }
+  
   list(
     cutoffs     = cutoffs,
-    diagnostics = do.call(rbind, diag_rows)
+    diagnostics = diagnostics
   )
 }
 

@@ -126,6 +126,30 @@ performance_table <- make_performance_table(
 print(performance_table, row.names = FALSE)
 
 ################################################################################
+# 1b. COMPLETE PERFORMANCE TABLE (raw + scaled metrics, for reviewers)
+################################################################################
+cat("\n========== 1b. COMPLETE PERFORMANCE TABLE ==========\n")
+
+# Separate from TABLE_METRICS on purpose -- this is an additional, standalone
+# output and must not change what feeds the CV-vs-test comparison in section 2
+COMPLETE_METRICS <- c(
+  "cindex",
+  "mean_auc",
+  "final_ibs",
+  "scaled_ibs",
+  paste0("auc_", RISK_GROUP_HORIZONS, "yr"),
+  paste0("brier_", RISK_GROUP_HORIZONS, "yr"),
+  paste0("scaled_brier_", RISK_GROUP_HORIZONS, "yr")
+)
+
+complete_performance_table <- make_performance_table(
+  aggregated_perf = perf$per_model,
+  metrics  = COMPLETE_METRICS,
+  outfile  = file.path(current_output_dir, "testset_performance_complete.xlsx")
+)
+print(complete_performance_table, row.names = FALSE)
+
+################################################################################
 # 2. NESTED CV vs TEST-SET COMPARISON (same metrics as Table above)
 ################################################################################
 cat("\n========== 2. NESTED CV vs TEST SET COMPARISON ==========\n")
@@ -779,6 +803,66 @@ for (tg in treat_groups) {
 dev.off()
 
 ################################################################################
+# 14. FOREST PLOT -- MeRS + TREATMENT + CLINICAL
+################################################################################
+cat("\n========== 14. MeRS + TREATMENT + CLINICAL ==========\n")
+
+if (HAVE_ROR && exists("treatgroup")) {
+  
+  # cox_data already carries MeRS + clinical_vars (built in section 8.0);
+  # attach Treatment the same way section 12 attaches it to fgr_data/fgr_data_ror
+  cox_data$Treatment <- treatgroup$Treatment[match(rownames(cox_data), treatgroup$Sample)]
+  cox_data$Treatment <- relevel(factor(cox_data$Treatment), ref = "Endo")
+  
+  keep_treat <- !is.na(cox_data$Treatment)
+  if (sum(!keep_treat) > 0) {
+    cat(sprintf("  Note: %d samples with missing Treatment excluded.\n", sum(!keep_treat)))
+  }
+  cox_data_treat <- cox_data[keep_treat, , drop = FALSE]
+  
+  # -- Cox model: RFI ~ MeRS + clinical_vars + Treatment --
+  cox_formula_treat <- as.formula(
+    paste("Surv(RFi_years, RFi_event) ~ MeRS +",
+          paste(c(clinical_vars, "Treatment"), collapse = " + "))
+  )
+  cox_model_treat <- coxph(cox_formula_treat, data = cox_data_treat)
+  
+  cox_forest_treat <- plot_forest_ggforest(
+    cox_model_treat, data = cox_data_treat,
+    cohort = COHORT_NAME, title = "MeRS + Clinical + Treatment"
+  )
+  pdf(file.path(current_output_dir, paste0("forest_cox_treatment", FOREST_SUFFIX, ".pdf")),
+      width = 8, height = 6)
+  print(cox_forest_treat)
+  dev.off()
+  cat(sprintf("  Saved: forest_cox_treatment%s.pdf\n", FOREST_SUFFIX))
+  
+  # -- Fine-Gray model: same predictors, competing-risk outcome --
+  fgr_treat_data <- cox_data_treat[, c("time_to_CompRisk_event", "CompRisk_event_coded",
+                                       "MeRS", clinical_vars, "Treatment")]
+  
+  fg_model_treat <- fit_fine_gray_model(
+    fgr_data = fgr_treat_data,
+    cr_time  = "time_to_CompRisk_event",
+    cr_event = "CompRisk_event_coded",
+    cause    = 1
+  )
+  fg_model_treat <- fg_model_treat$model
+  
+  fg_forest_treat <- plot_forest_finegray(
+    fg_model_treat, cohort = COHORT_NAME, title = "MeRS + Clinical + Treatment"
+  )
+  pdf(file.path(current_output_dir, paste0("forest_fg_treatment", FOREST_SUFFIX, ".pdf")),
+      width = 8, height = 6)
+  print(fg_forest_treat)
+  dev.off()
+  cat(sprintf("  Saved: forest_fg_treatment%s.pdf\n", FOREST_SUFFIX))
+  
+} else {
+  cat("  Skipping section 14 -- cox_data/treatgroup unavailable.\n")
+}
+
+################################################################################
 # 15. MeRS vs CLINICAL VARIABLES — CORRELATION / ASSOCIATION
 ################################################################################
 cat("\n========== 15. MeRS vs CLINICAL VARIABLES ==========\n")
@@ -871,6 +955,60 @@ mers_corr <- plot_mixed_correlation_matrix(
 )
 print(mers_corr$cor_mat)
 
+################################################################################
+# 17. INTEGRATED TEST-SET SAMPLE ANNOTATION TABLE (for exploratory follow-up)
+################################################################################
+cat("\n========== 17. INTEGRATED TEST-SET ANNOTATION TABLE ==========\n")
+
+test_ids      <- read_csv(COHORT_TEST_IDS[[COHORT_NAME]], col_names = FALSE, show_col_types = FALSE)[[1]]
+annotation_table <- load_clinical_data(test_ids, INFILE_CLINICAL)
+cat(sprintf("Step 1: base clinical table -- %d samples\n", nrow(annotation_table)))
+
+# --------------------------------------------------------------------------
+# Step: Match all variables from fgr_data by Sample ID (not row order)
+# --------------------------------------------------------------------------
+idx <- match(annotation_table$Sample, rownames(fgr_data))
+
+cols_to_add <- c(
+  "Treatment",
+  "time_to_CompRisk_event",
+  "CompRisk_event_coded",
+  "RFi_event",
+  "RFi_years",
+  "MeRS",
+  "risk_mrs_5y",
+  "risk_clin_5y",
+  "risk_combined_5y",
+  "group_mrs_5y",
+  "group_clin_5y",
+  "group_combined_5y",
+  "risk_mrs_8y",
+  "risk_clin_8y",
+  "risk_combined_8y",
+  "group_mrs_8y",
+  "group_clin_8y",
+  "group_combined_8y"
+)
+
+annotation_table[cols_to_add] <- fgr_data[idx, cols_to_add, drop = FALSE]
+cat(sprintf(
+  "Step: fgr_data variables matched for %d / %d samples\n",
+  sum(!is.na(idx)), nrow(annotation_table)
+))
+
+# Save
+# --------------------------------------------------------------------------
+cat(sprintf("\nFinal integrated annotation table: %d samples, %d columns\n",
+            nrow(annotation_table), ncol(annotation_table)))
+
+write.csv(annotation_table,
+          file.path(current_output_dir, "testset_integrated_annotation.csv"),
+          row.names = FALSE)
+
+cat("  Saved: testset_integrated_annotation.csv\n")
+################################################################################
+################################################################################
+################################################################################
 ggsave(file.path(current_output_dir, "mers_ror_clinical_correlation_matrix.pdf"),
        mers_corr$plot, width = 7, height = 6)
 print(mers_corr$plot)

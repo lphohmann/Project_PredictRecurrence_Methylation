@@ -361,9 +361,12 @@ cat(sprintf("\n--- Timepoint Risk Score Cutoffs ---\n"))
 fgr_data$RFi_event <- clinical_data$RFi_event[match(rownames(fgr_data), clinical_data$Sample)]
 fgr_data$RFi_years <- clinical_data$RFi_years[match(rownames(fgr_data), clinical_data$Sample)]
 
-mrs_cutoff_res      <- compute_risk_cutoffs(fgr_MRS,  fgr_MRS_data,  fgr_data, EVAL_TIMES)
-clin_cutoff_res     <- compute_risk_cutoffs(fgr_CLIN, fgr_CLIN_data, fgr_data, EVAL_TIMES)
-combined_cutoff_res <- compute_risk_cutoffs(fgr_COMBINED, fgr_COMBINED_data, fgr_data, EVAL_TIMES)
+mrs_cutoff_res      <- compute_risk_cutoffs(fgr_MRS,  fgr_MRS_data,  fgr_data, EVAL_TIMES,
+                                            model_label = "MRS",      output_dir = current_output_dir)
+clin_cutoff_res     <- compute_risk_cutoffs(fgr_CLIN, fgr_CLIN_data, fgr_data, EVAL_TIMES,
+                                            model_label = "Clinical", output_dir = current_output_dir)
+combined_cutoff_res <- compute_risk_cutoffs(fgr_COMBINED, fgr_COMBINED_data, fgr_data, EVAL_TIMES,
+                                            model_label = "Combined", output_dir = current_output_dir)
 
 # Log diagnostics
 cutoff_list <- list(MRS = mrs_cutoff_res, Clinical = clin_cutoff_res, Combined = combined_cutoff_res)
@@ -376,6 +379,16 @@ for (i in seq_along(cutoff_list)) {
 selected_cutoffs_mrs      <- mrs_cutoff_res$cutoffs
 selected_cutoffs_clin     <- clin_cutoff_res$cutoffs
 selected_cutoffs_combined <- combined_cutoff_res$cutoffs
+
+all_cutoff_diagnostics <- rbind(
+  mrs_cutoff_res$diagnostics,
+  clin_cutoff_res$diagnostics,
+  combined_cutoff_res$diagnostics
+)
+write.csv(all_cutoff_diagnostics,
+          file.path(current_output_dir, "risk_cutoffs_all_models.csv"),
+          row.names = FALSE)
+cat("  Saved: risk_cutoffs_all_models.csv\n")
 
 ###############################################################################
 # SAVE DEPLOYMENT OBJECT (for applying to independent data)

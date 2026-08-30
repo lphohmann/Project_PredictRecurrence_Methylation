@@ -140,14 +140,6 @@ clinical_data <- define_competing_risk_outcome(clinical_data,
                                                os_event_col  = "OS_event",
                                                os_time_col   = "OS_years")
 
-################################################################################
-# plot what?
-################################################################################
-
-# correlation between model risk predicitons
-
-# model coef represntations (shows wight of mers)
-
 
 ################################################################################
 # CLEANUP AND FINISH
