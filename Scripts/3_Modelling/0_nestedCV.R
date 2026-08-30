@@ -179,7 +179,7 @@ outer_folds <- createFolds(
 
 # Storage for results
 outer_fold_results <- list()
-
+filtered_cpgs_per_fold <- list()   # post-variance-filter CpG IDs, kept separate on purpose
 ################################################################################
 # OUTER CV LOOP - Performance Estimation
 ################################################################################
@@ -231,6 +231,8 @@ for (fold_idx in 1:N_OUTER_FOLDS) {
     X = X_train,
     vars_preserve = NULL,
     variance_quantile = VARIANCE_QUANTILE)
+  
+  filtered_cpgs_per_fold[[fold_idx]] <- colnames(X_train_filtered)   
   
   # PURPOSE: Select features predictive of recurrence
   # Cox proportional hazards with elastic net regularization
@@ -732,6 +734,10 @@ save(nCV_results, file = file.path(current_output_dir,
                                    "outer_fold_results.RData"))
 
 cat("Outer fold results saved (complete with aggregations)\n")
+
+save(filtered_cpgs_per_fold,
+     file = file.path(current_output_dir, "filtered_cpgs_per_fold.RData"))
+cat("Post-variance-filter CpG IDs per fold saved\n")
 
 ################################################################################
 # CLEANUP AND FINISH

@@ -165,7 +165,7 @@ X_filtered <- prepare_filtered_features(
   X = X,
   vars_preserve = NULL,
   variance_quantile = VARIANCE_QUANTILE)
-
+filtered_cpgs_finalmodel <- colnames(X_filtered)   # NEW
 # --------------------------------------------------------------------------
 # CoxNet for RFI
 cat(sprintf("\n========== COXNET FOR RFI ==========\n"))
@@ -419,9 +419,12 @@ deployment_object <- list(
 )
 
 save(deployment_object, file = file.path(current_output_dir, "deployment_object.RData"))
+save(filtered_cpgs_finalmodel,
+     file = file.path(current_output_dir, "filtered_cpgs_finalmodel.RData"))
 
 cat("\nSaved:\n")
 cat("  - deployment_object.RData (minimal object for test set predictions)\n")
+cat("  - filtered_cpgs_finalmodel.RData (post-variance-filter CpGs, final model)\n")
 
 ###############################################################################
 # CLEANUP AND FINISH
